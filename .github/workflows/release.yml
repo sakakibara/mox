@@ -1,19 +1,18 @@
 name: release
 
 # Cut a release by pushing a v<x.y.z> tag. Before tagging:
-#   - build.zig.zon `.version` equals the tag (the build job enforces this).
+#   - build.zig.zon `.version` equals the tag (the release job enforces this).
 #   - CHANGELOG.md has a dated section for the version; its body becomes the
 #     release notes.
-# Push main, watch ci go green on every platform, then tag. The test job below
-# re-runs the suite on the tagged commit across all platforms and gates the
-# build, so a tag on an untested commit cannot publish.
+# A tag publishes only when it points at a commit on a branch that releases
+# that is the squash commit of a merged PR whose head passed ci-ok with the
+# same tree.
 
 on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: release-${{ github.ref }}
@@ -23,95 +22,45 @@ env:
   ZIG_VERSION: "0.16.0"
 
 jobs:
-  # Re-run the full suite on every platform for the exact tagged commit, so a
-  # tag on an untested commit cannot publish a broken build even if ci was not
-  # watched to green first. build-and-release waits on this.
-  test:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: install zig (unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          case "${{ runner.os }}-${{ runner.arch }}" in
-            Linux-X64)   triple=x86_64-linux ;;
-            Linux-ARM64) triple=aarch64-linux ;;
-            macOS-ARM64) triple=aarch64-macos ;;
-            macOS-X64)   triple=x86_64-macos ;;
-            *) echo "unsupported runner: ${{ runner.os }}-${{ runner.arch }}"; exit 1 ;;
-          esac
-          url="https://ziglang.org/download/${ZIG_VERSION}/zig-${triple}-${ZIG_VERSION}.tar.xz"
-          mkdir -p "$HOME/zig"
-          curl -fsSL "$url" | tar -xJ -C "$HOME/zig"
-          echo "$HOME/zig/zig-${triple}-${ZIG_VERSION}" >> "$GITHUB_PATH"
-
-      - name: install zig (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $url = "https://ziglang.org/download/$env:ZIG_VERSION/zig-x86_64-windows-$env:ZIG_VERSION.zip"
-          $dst = Join-Path $env:USERPROFILE 'zig'
-          New-Item -ItemType Directory -Force -Path $dst | Out-Null
-          Invoke-WebRequest -Uri $url -OutFile zig.zip
-          Expand-Archive -LiteralPath zig.zip -DestinationPath $dst
-          "$dst\zig-x86_64-windows-$env:ZIG_VERSION" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-
-      - name: fmt
-        run: zig fmt --check build.zig src tests
-      - name: ascii punctuation
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          if LC_ALL=C grep -rnE $'\xe2\x80[\x93\x94\x98\x99\x9c\x9d\xa2\xa6\xb2]|\xe2\x86[\x90-\x99]|\xc2[\xa0\xb7]' build.zig src tests docs README.md CHANGELOG.md install.sh install.ps1; then
-            echo "non-ASCII punctuation found; write it in ASCII" >&2
-            exit 1
-          fi
-      - name: build
-        run: zig build
-      - name: test
-        # On Windows a process started alongside a test binary can inherit its output pipe and keep
-        # it open after the binary exits; the build runner waits max(--test-timeout, 60s) for it.
-        # The flag also caps each test at 10m.
-        run: zig build test --summary all --test-timeout 10m
-      - name: installer (unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: sh tests/installer_test.sh
-      - name: installer (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: pwsh -NoProfile -File tests/installer_test.ps1
-      - name: installer parse (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $e = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1), [ref]$null, [ref]$e)
-          if ($e) { $e | ForEach-Object { $_.Message }; exit 1 }
-          Write-Host "install.ps1 parses"
-
   # One job cross-compiles every target (Zig cross-compiles from Linux), packages
   # them, writes SHA256SUMS, and publishes -- so no artifacts pass between jobs.
   build-and-release:
-    needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {contents: write, checks: read, pull-requests: read}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: {fetch-depth: 0, persist-credentials: false}
+
+      - name: verify the tagged commit is a tested squash commit
+        shell: bash
+        env: {GH_TOKEN: "${{ github.token }}", sha: "${{ github.sha }}", repo: "${{ github.repository }}"}
+        run: |
+          b=$(git branch -r --contains "$sha" --format='%(refname:lstrip=3)' | grep -Ex 'main|zig-[0-9]+\.[0-9]+|v[0-9]+(\.[0-9]+)?\.x' || true)
+          [ -n "$b" ] || { echo "tag is on no branch that releases"; exit 1; }
+          [ -n "$repo" ] && r=repos/$repo &&
+          head=$(gh api "$r/commits/$sha/pulls" --jq \
+            ".[] | select(.merged_at != null and .merge_commit_sha == \"$sha\") | .head.sha") &&
+          [ -n "$head" ] &&
+          ok=$(gh api "$r/commits/$head/check-runs?check_name=ci-ok&app_id=15368" \
+            --jq '[.check_runs[] | select(.conclusion == "success")] | length') &&
+          [ "$ok" -gt 0 ] &&
+          t1=$(gh api "$r/git/commits/$sha" --jq .tree.sha) &&
+          t2=$(gh api "$r/git/commits/$head" --jq .tree.sha) &&
+          [ -n "$t1" ] && [ "$t1" = "$t2" ] ||
+            { echo "$sha is not a tested squash commit"; exit 1; }
 
       # Fail before the build if the tag, build.zig.zon, and CHANGELOG.md
-      # disagree, or the changelog section is missing. Cheapest gate first.
+      # disagree, or the changelog section is missing.
       - name: verify version and extract notes
         shell: bash
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
+          if ! printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "tag ${GITHUB_REF_NAME} is not v<major>.<minor>.<patch>" >&2
+            exit 1
+          fi
           zon_version="$(sed -n 's/^[[:space:]]*\.version = "\(.*\)",/\1/p' build.zig.zon)"
           if [ "$version" != "$zon_version" ]; then
             echo "tag ${GITHUB_REF_NAME} does not match build.zig.zon version $zon_version" >&2
@@ -172,13 +121,17 @@ jobs:
           sha256sum mox-* > SHA256SUMS
           echo "== dist =="; ls -la; echo "== SHA256SUMS =="; cat SHA256SUMS
 
-      # Publish with softprops (third-party) pinned to a commit SHA, not a movable
-      # tag, so a compromised or retagged release cannot run with this job's
-      # contents:write token. SHA is v3.0.2.
-      - name: create release
-        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228
+      # Created as a draft, so no published release is ever without its assets.
+      - name: create the draft release
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         with:
           name: ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
+          draft: true
           files: dist/*
           fail_on_unmatched_files: true
+
+      - name: publish the release
+        shell: bash
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: gh release edit "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --draft=false
