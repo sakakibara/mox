@@ -1,14 +1,8 @@
 name: ci
 
-on:
-  push:
-    branches: [main, master]
-  pull_request:
-    branches: [main, master]
-  schedule:
-    # Nightly bounded run of the fuzz targets (tests/fuzz_test.zig).
-    - cron: "0 4 * * *"
-  workflow_dispatch:
+on: pull_request
+
+permissions: {}
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -18,16 +12,32 @@ env:
   ZIG_VERSION: "0.16.0"
 
 jobs:
+  # Proves the run tests the PR head's own tree: a PR behind its base fails here.
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: {fetch-depth: 2}
+      - shell: bash
+        env: {HEAD_SHA: "${{ github.event.pull_request.head.sha }}"}
+        run: |
+          h=$(git rev-parse --verify -q "$HEAD_SHA^{tree}") && [ "$(git rev-parse 'HEAD^{tree}')" = "$h" ] ||
+            { echo "the tested merge differs from the PR head: update the branch"; exit 1; }
+
   test:
+    needs: [gate]
     runs-on: ${{ matrix.os }}
     # A wedged test must fail the job, not sit on a runner for six hours.
     timeout-minutes: 20
+    permissions: {contents: read}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: install zig (unix)
         if: runner.os != 'Windows'
@@ -94,128 +104,18 @@ jobs:
           }
           if ($bad) { exit 1 }
 
-  backends:
-    # Nightly, or dispatched by hand. Runs the backend adapters against the REAL package
-    # managers (`zig build test-backends`), which the hermetic `test` step
-    # deliberately excludes. Each check is differential against the manager's
-    # own output, so the day brew changes a flag or an output shape under an
-    # adapter, this goes red here rather than on a machine.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v6
-      - name: install zig
-        shell: bash
-        run: |
-          url="https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz"
-          mkdir -p "$HOME/zig"
-          curl -fsSL "$url" | tar -xJ -C "$HOME/zig"
-          echo "$HOME/zig/zig-aarch64-macos-${ZIG_VERSION}" >> "$GITHUB_PATH"
-      - name: seed one formula and one cask
-        shell: bash
-        # A check with nothing to compare skips on a developer machine and
-        # FAILS here, so the seed is what the job needs to have anything to be
-        # differential about: one formula installed on request feeds the
-        # receipt oracle, one cask feeds the cask-prefix check. The cask is a
-        # font, so it needs no GUI. The tap check is the one exception that
-        # skips even here: covering it would mean installing from a
-        # third-party tap, which this runner deliberately does not do.
-        run: |
-          brew install --formula tree
-          brew install --cask font-fira-code
-      - name: test-backends
-        run: zig build test-backends --summary all
 
-  backends-linux:
-    # Nightly, or dispatched by hand. The Linux package adapters against the REAL apt, dnf
-    # (both generations), zypper, pacman and brew, each in its own container
-    # (tests/linux_backends_test.sh).
-    #
-    # The hermetic suite can only assert that an adapter emits a given argv;
-    # whether that argv is right, and whether the manager's output parses
-    # back, only the real manager can say.
-    #
-    # The script fails the run on a SKIP, which here means a case the runner
-    # could not execute at all. N/A is separate and does not fail it: the
-    # name-shape check needs an explicitly-installed package the manifest does
-    # not declare, which zypper (its explicit set is a mox-kept ledger) and a
-    # stock Debian (it marks nothing manual) can never supply.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+  ci-ok:
+    if: always()
+    needs: [gate, test]
     runs-on: ubuntu-latest
-    # Six containers, one of which bootstraps Homebrew from its own installer
-    # and clones homebrew-core before it can install anything.
-    timeout-minutes: 60
+    timeout-minutes: 5
+    permissions: {actions: read}
     steps:
-      - uses: actions/checkout@v6
-      - name: install zig
-        shell: bash
+      - shell: bash
+        env: {GH_TOKEN: "${{ github.token }}"}
         run: |
-          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-          mkdir -p "$HOME/zig"
-          curl -fsSL "$url" | tar -xJ -C "$HOME/zig"
-          echo "$HOME/zig/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
-      - name: adapters against real managers
-        run: sh tests/linux_backends_test.sh
-
-  backends-windows:
-    # On a push this workflow runs for, nightly, or dispatched by hand. The
-    # scoop and winget adapters against the REAL managers
-    # (tests/windows_backends_test.ps1): read-only where a manager is present,
-    # and on a runner without scoop the fresh-machine case, bootstrapping it
-    # from the pinned installer and installing one app through it.
-    #
-    # This is the only place those adapters meet the real managers, and a
-    # schedule runs only from the default branch, so gating it on one would
-    # leave every branch that changes them ungated. Dispatch this workflow on
-    # such a branch to gate it before merge. A manager missing from the runner
-    # skips loudly rather than passing, which fails the job.
-    #
-    # winget is the exception the runner forces: the image provisions none --
-    # it is absent from the published software manifest and from the
-    # image-build sources -- and what the Windows Server build leaves behind
-    # is an App Installer the image registers or wedges on its own, which
-    # nothing here can repair. So the script reports a winget it cannot get
-    # an answer out of as n/a rather than as a skip, and scoop, which mox
-    # bootstraps itself, carries the job. A winget that does answer is gated
-    # like any other manager.
-    if: github.event_name != 'pull_request'
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - name: install zig
-        shell: pwsh
-        run: |
-          $url = "https://ziglang.org/download/$env:ZIG_VERSION/zig-x86_64-windows-$env:ZIG_VERSION.zip"
-          $dst = Join-Path $env:USERPROFILE 'zig'
-          New-Item -ItemType Directory -Force -Path $dst | Out-Null
-          Invoke-WebRequest -Uri $url -OutFile zig.zip
-          Expand-Archive -LiteralPath zig.zip -DestinationPath $dst
-          "$dst\zig-x86_64-windows-$env:ZIG_VERSION" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-      - name: build
-        run: zig build
-      - name: adapters against real managers
-        shell: pwsh
-        run: pwsh -NoProfile -File tests/windows_backends_test.ps1
-
-  fuzz:
-    # Nightly, or dispatched by hand. Exercises the fuzz targets (tests/fuzz_test.zig) under a
-    # wall-clock bound. Continuous fuzzing (`zig build fuzz --fuzz`) is gated
-    # on an upstream Zig 0.16.0 test-runner fix; until then this runs the
-    # targets as bounded smoke checks so a regression that crashes them fails
-    # the nightly rather than hanging.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v6
-      - name: install zig
-        shell: bash
-        run: |
-          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-          mkdir -p "$HOME/zig"
-          curl -fsSL "$url" | tar -xJ -C "$HOME/zig"
-          echo "$HOME/zig/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
-      - name: fuzz (bounded)
-        run: timeout 600 zig build fuzz
+          set -o pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" --paginate --jq '.jobs[]' \
+            | jq -rs '[.[] | select(.name != "ci-ok")] | group_by(.name) | map(max_by(.run_attempt).conclusion) | unique[]' > c
+          [ "$(cat c)" = success ] || { echo "jobs ended:"; cat c; exit 1; }

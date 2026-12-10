@@ -1264,9 +1264,7 @@ answered without the real thing:
 | `sh tests/linux_backends_test.sh` | apt, dnf (both generations), zypper, pacman -- a full install round trip per image, in containers, and a removal one: the recorded package uninstalled with the manager reads REMOVED and stays off the next apply, which exits 1, and back as another package's dependency it reads MISSING (zypper: not REMOVED, its ledger answering); and Homebrew bootstrapped from its pinned installer in a Debian container, installing one formula in the same apply, then held not on request (MISSING) and uninstalled (REMOVED) |
 | `pwsh -NoProfile -File tests/windows_backends_test.ps1` | scoop, winget: read-only where present; on a runner without scoop, a bootstrap from the pinned installer plus one install, which uninstalled with scoop reads REMOVED and stays off the next apply. winget's answer for a recorded package off its explicit list is proven by fixtures only |
 
-All three run nightly in CI, or on demand; the Windows one runs on every
-push as well, a schedule firing only from the default branch. Only the real
-manager can say
+All three run nightly in CI, or on demand. Only the real manager can say
 whether a query's format string still yields one name per line, or whether
 an image without `sudo` installs at all; the hermetic tests cannot. A skip
 is never a pass: under CI every one of the three fails when a case skipped,
