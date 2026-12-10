@@ -60,6 +60,21 @@ place with `mox upgrade` (it verifies the download against `SHA256SUMS`).
 
 To build from source instead (requires Zig 0.16.0): `zig build`.
 
+## Compatibility
+
+- **Zig:** mox builds with Zig 0.16 (`minimum_zig_version = 0.16.0`), and
+  release binaries are built with Zig 0.16.0.
+- **0.13.x:** security and data-loss fixes through 2027-01-20, released as
+  patches from a `v0.13.x` branch.
+- **0.12.x:** security and data-loss fixes through 2027-01-19, released as
+  patches from a `v0.12.x` branch.
+- Either date moves earlier only with 90 days' notice in this section.
+- **Pull requests:** against `main`.
+- **Versioning:** semantic versioning. Before 1.0, a minor release (0.y.0)
+  may break and a patch (0.y.z) never does. Breaking changes are listed
+  under **Upgrading** in the [CHANGELOG](CHANGELOG.md), and their commits
+  are marked with `!` in the subject.
+
 ## Quickstart
 
 Two motions cover everything:
