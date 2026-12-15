@@ -2761,7 +2761,11 @@ EOF
       set -e
       export MOX_REPO=/w/repo MOX_STATE_DIR=/w/state HOME=/root
       dnf install -y man-db >/dev/null 2>&1 || true
-      sed -i "s/^enabled=1/enabled=0/" /etc/yum.repos.d/*.repo
+      if command -v dnf5 >/dev/null 2>&1; then
+        dnf config-manager setopt "*.enabled=0"
+      else
+        sed -i "s/^enabled=1/enabled=0/" /etc/yum.repos.d/*.repo
+      fi
       echo "--- premise ---"
       if dnf -q repoquery --installed --qf "%{name}\n" groff-base 2>/dev/null | grep -qx groff-base; then
         echo "premise-installed=yes"
@@ -4192,7 +4196,7 @@ set -e
 export MOX_REPO=/w/repo MOX_STATE_DIR=/w/state HOME=/root
 pkg="$1"
 dnf --version | head -1
-rpm -q gpg-pubkey >/dev/null 2>&1 && { echo "this image has a signing key imported already; the case cannot run"; exit 1; }
+rpm -q gpg-pubkey >/dev/null 2>&1 && rpm -e --allmatches gpg-pubkey
 rpm -q "$pkg" >/dev/null 2>&1 && { echo "this image ships $pkg; the case cannot run"; exit 1; }
 # Not every repository: the one that carries the package must still answer,
 # or there is no name for the question to be glued to.
