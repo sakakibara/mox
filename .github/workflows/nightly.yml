@@ -27,12 +27,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: install zig
-        shell: bash
-        run: |
-          url="https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz"
-          mkdir -p "$HOME/zig"
-          curl -fsSL "$url" | tar -xJ -C "$HOME/zig"
-          echo "$HOME/zig/zig-aarch64-macos-${ZIG_VERSION}" >> "$GITHUB_PATH"
+        uses: sakakibara/setup-zig@cb63e0acc2fef51d6e68bf32f79baf565c29be8f # v1.0.0
+        with: {version: "${{ env.ZIG_VERSION }}"}
       - name: seed one formula and one cask
         shell: bash
         # A check with nothing to compare skips on a developer machine and
@@ -70,12 +66,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: install zig
-        shell: bash
-        run: |
-          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-          mkdir -p "$HOME/zig"
-          curl -fsSL "$url" | tar -xJ -C "$HOME/zig"
-          echo "$HOME/zig/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+        uses: sakakibara/setup-zig@cb63e0acc2fef51d6e68bf32f79baf565c29be8f # v1.0.0
+        with: {version: "${{ env.ZIG_VERSION }}"}
       - name: adapters against real managers
         run: sh tests/linux_backends_test.sh
 
@@ -106,14 +98,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: install zig
-        shell: pwsh
-        run: |
-          $url = "https://ziglang.org/download/$env:ZIG_VERSION/zig-x86_64-windows-$env:ZIG_VERSION.zip"
-          $dst = Join-Path $env:USERPROFILE 'zig'
-          New-Item -ItemType Directory -Force -Path $dst | Out-Null
-          Invoke-WebRequest -Uri $url -OutFile zig.zip
-          Expand-Archive -LiteralPath zig.zip -DestinationPath $dst
-          "$dst\zig-x86_64-windows-$env:ZIG_VERSION" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+        uses: sakakibara/setup-zig@cb63e0acc2fef51d6e68bf32f79baf565c29be8f # v1.0.0
+        with: {version: "${{ env.ZIG_VERSION }}"}
       - name: build
         run: zig build
       - name: adapters against real managers
@@ -132,11 +118,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: install zig
-        shell: bash
-        run: |
-          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-          mkdir -p "$HOME/zig"
-          curl -fsSL "$url" | tar -xJ -C "$HOME/zig"
-          echo "$HOME/zig/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+        uses: sakakibara/setup-zig@cb63e0acc2fef51d6e68bf32f79baf565c29be8f # v1.0.0
+        with: {version: "${{ env.ZIG_VERSION }}"}
       - name: fuzz (bounded)
         run: timeout 600 zig build fuzz
