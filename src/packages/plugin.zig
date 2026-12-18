@@ -828,8 +828,8 @@ test "limitation: an oversize or control-carrying line is bad output, not a note
     defer arena.deinit();
     const a = arena.allocator();
 
-    const long = try std.fmt.allocPrint(a, "{s}\n", .{"x" ** (limitation_max + 1)});
-    const at_cap = try std.fmt.allocPrint(a, "{s}\n", .{"x" ** limitation_max});
+    const long = try std.fmt.allocPrint(a, "{s}\n", .{&@as([limitation_max + 1]u8, @splat('x'))});
+    const at_cap = try std.fmt.allocPrint(a, "{s}\n", .{&@as([limitation_max]u8, @splat('x'))});
     var fake: exec.Fake = .{ .arena = a, .entries = &.{
         .{ .argv = "/r/scripts/backends/macports limitation", .stdout = long, .once = true },
         .{ .argv = "/r/scripts/backends/macports limitation", .stdout = "variants \x1b[31mare not\x1b[0m tracked\n", .once = true },

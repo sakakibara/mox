@@ -720,13 +720,13 @@ test "decode: every encoding reads back the value it wrote" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const values = [_][]const u8{ "plain", "C:\\temp \"x\" $HOME `id` it's", "tab\there\x01", "a\u{2028}b\u{85}c", "caf\u{e9} \u{201C}q\u{201D} \u{2019}s", "l1\nl2" };
-    inline for (@typeInfo(Encoding).@"enum".fields) |f| {
-        const ctx: Context = .{ .enc = @enumFromInt(f.value), .indent = 2, .terminator = "EOF" };
+    inline for (@typeInfo(Encoding).@"enum".field_names) |enc_name| {
+        const ctx: Context = .{ .enc = @field(Encoding, enc_name), .indent = 2, .terminator = "EOF" };
         for (values) |v| switch (try encode(a, v, ctx)) {
             .bytes => |b| {
                 const back = (try decode(a, b, ctx)) orelse return error.TestUnexpectedResult;
                 testing.expectEqualStrings(v, back) catch |e| {
-                    std.debug.print("encoding {s}\n", .{f.name});
+                    std.debug.print("encoding {s}\n", .{enc_name});
                     return e;
                 };
             },

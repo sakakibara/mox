@@ -194,7 +194,7 @@ fn writeAtomicImpl(io: Io, live_path: []const u8, content: []const u8, mode: u32
         try f.sync(io);
     }
     // chmod after close to enforce the exact mode regardless of umask.
-    // Zig 0.16's std.posix doesn't expose chmod; std.c.chmod is the
+    // Zig 0.17's std.posix doesn't expose chmod; std.c.chmod is the
     // cross-POSIX path (linux + darwin + BSDs). A discarded failure would
     // leave a restrictive-mode file (0600/0444) at the umask default (e.g.
     // 0644), exposing a secret: on failure the write fails rather than
@@ -232,7 +232,7 @@ fn writeAtomicImpl(io: Io, live_path: []const u8, content: []const u8, mode: u32
 }
 
 /// Set `path`'s mode via `std.c.chmod` (the cross-POSIX path std.posix does
-/// not expose in Zig 0.16; on Windows it toggles the read-only bit). Returns
+/// not expose in Zig 0.17; on Windows it toggles the read-only bit). Returns
 /// false on failure so the caller can fail the write rather than leave a
 /// restrictive-mode file at the umask default.
 fn chmodPath(path: []const u8, mode: u32) bool {
@@ -469,7 +469,7 @@ test "guardLiveRead: regular and absent proceed; a FIFO is special and never ope
     // The guard itself must not open the FIFO: a stat is kind-only, so this
     // classification returns immediately even with no peer attached.
     const fifo = try std.fs.path.join(a, &.{ base, "pipe" });
-    const fifo_z = try a.dupeZ(u8, fifo);
+    const fifo_z = try a.dupeSentinel(u8, fifo, 0);
     try std.testing.expectEqual(@as(c_int, 0), mkfifo(fifo_z, 0o644));
     switch (guardLiveRead(io, fifo)) {
         .special => |k| try std.testing.expectEqual(Io.File.Kind.named_pipe, k),

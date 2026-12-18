@@ -8,6 +8,8 @@ const mox = @import("mox");
 
 const Io = std.Io;
 
+pub const repeat = mox.testutil.repeat;
+
 pub const RunResult = struct { rc: u8, out: []const u8, err: []const u8 };
 
 pub const Harness = struct {

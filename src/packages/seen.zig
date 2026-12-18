@@ -749,7 +749,7 @@ test "linuxIdentity: a machine-id read denied by its permissions says to make it
     const a = arena.allocator();
     try tmp.dir.writeFile(io, .{ .sub_path = "machine-id", .data = "e7e7e7\n" });
     const etc = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "machine-id" });
-    const etc_z = try a.dupeZ(u8, etc);
+    const etc_z = try a.dupeSentinel(u8, etc, 0);
     try testing.expectEqual(@as(c_int, 0), std.c.chmod(etc_z, 0o000));
     defer _ = std.c.chmod(etc_z, 0o600);
     const got = try linuxIdentity(a, io, &.{etc});
@@ -771,7 +771,7 @@ test "linuxIdentity: a machine-id behind a directory that denies search says to 
     try tmp.dir.writeFile(io, .{ .sub_path = "etc/machine-id", .data = "e7e7e7\n" });
     const dir = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "etc" });
     const etc = try std.fs.path.join(a, &.{ dir, "machine-id" });
-    const dir_z = try a.dupeZ(u8, dir);
+    const dir_z = try a.dupeSentinel(u8, dir, 0);
     try testing.expectEqual(@as(c_int, 0), std.c.chmod(dir_z, 0o000));
     defer _ = std.c.chmod(dir_z, 0o700);
     const got = try linuxIdentity(a, io, &.{etc});
@@ -1011,7 +1011,7 @@ test "load: a record read denied by its permissions says to make it readable" {
     const owner = ownerOf("machine-a");
     var brew: test_backend.Fake = .{ .name = "brew" };
     try replace(a, io, state, "brew", &owner, &.{"ripgrep"});
-    const brew_z = try a.dupeZ(u8, try path(a, state, "brew", &owner));
+    const brew_z = try a.dupeSentinel(u8, try path(a, state, "brew", &owner), 0);
     try testing.expectEqual(@as(c_int, 0), std.c.chmod(brew_z, 0o000));
     defer _ = std.c.chmod(brew_z, 0o600);
 
@@ -1038,7 +1038,7 @@ test "load: a record path holding a directory its permissions deny is not a file
     var brew: test_backend.Fake = .{ .name = "brew" };
     const brew_path = try path(a, state, "brew", &owner);
     try Io.Dir.cwd().createDirPath(io, brew_path);
-    const brew_z = try a.dupeZ(u8, brew_path);
+    const brew_z = try a.dupeSentinel(u8, brew_path, 0);
     try testing.expectEqual(@as(c_int, 0), std.c.chmod(brew_z, 0o000));
     defer _ = std.c.chmod(brew_z, 0o700);
 
@@ -1063,7 +1063,7 @@ test "load: a record behind a directory that denies search says to make it and t
     var brew: test_backend.Fake = .{ .name = "brew" };
     try replace(a, io, state, "brew", &owner, &.{"ripgrep"});
     const brew_path = try path(a, state, "brew", &owner);
-    const dir_z = try a.dupeZ(u8, std.fs.path.dirname(brew_path).?);
+    const dir_z = try a.dupeSentinel(u8, std.fs.path.dirname(brew_path).?, 0);
     try testing.expectEqual(@as(c_int, 0), std.c.chmod(dir_z, 0o000));
     defer _ = std.c.chmod(dir_z, 0o700);
 

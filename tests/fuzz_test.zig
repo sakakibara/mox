@@ -12,8 +12,6 @@
 //! Each property has two vehicles sharing one checker: a deterministic
 //! seeded sweep that runs on every `zig build test`, and a Smith target that
 //! runs once as a bounded smoke check there and under `zig build fuzz`.
-//! Continuous fuzzing is unavailable: under Zig 0.16.0 `--fuzz` fails to
-//! compile the shipped test runner.
 
 const std = @import("std");
 const mox = @import("mox");
@@ -389,7 +387,7 @@ test "property: partial replaceOwned output passes its own invariant check" {
     const iterations = 150;
     var buf: [768]u8 = undefined;
     for (partial_cases) |case| {
-        var prng = std.Random.DefaultPrng.init(0x706172 ^ @as(u64, @intFromEnum(case.format)));
+        var prng = std.Random.DefaultPrng.init(0x706172 ^ @as(u64, @backingInt(case.format)));
         const rng = prng.random();
         var i: usize = 0;
         while (i < iterations) : (i += 1) {

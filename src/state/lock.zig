@@ -608,7 +608,7 @@ pub fn sameBoot(a: []const u8, b: []const u8) bool {
 /// has not exited, or cannot be opened for want of access (it exists).
 pub fn processAlive(pid: Pid) bool {
     if (is_windows) return windowsProcessAlive(pid);
-    std.posix.kill(@intCast(pid), @enumFromInt(0)) catch return false;
+    std.posix.kill(@intCast(pid), @fromBackingInt(@intCast(0))) catch return false;
     return true;
 }
 

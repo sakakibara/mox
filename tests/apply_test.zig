@@ -40,7 +40,7 @@ fn pidIn(a: std.mem.Allocator, io: Io, path: []const u8) !std.posix.pid_t {
 fn groupGone(io: Io, pgid: std.posix.pid_t, ms: i64) bool {
     const started = Io.Clock.awake.now(io);
     while (started.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < ms) {
-        std.posix.kill(-pgid, @enumFromInt(0)) catch return true;
+        std.posix.kill(-pgid, @fromBackingInt(@intCast(0))) catch return true;
         const step: Io.Timeout = .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(10), .clock = .awake } };
         step.sleep(io) catch return false;
     }
@@ -805,7 +805,7 @@ fn treeContainsBytes(io: Io, a: std.mem.Allocator, dir: []const u8, needle: []co
 
 fn chmod(io: Io, a: std.mem.Allocator, path: []const u8, mode: u32) !void {
     _ = io;
-    const z = try a.dupeZ(u8, path);
+    const z = try a.dupeSentinel(u8, path, 0);
     _ = std.c.chmod(z.ptr, @intCast(mode));
 }
 

@@ -1277,7 +1277,7 @@ fn groupGone(io: Io, pgid: std.posix.pid_t, ms: i64) bool {
     if (builtin.os.tag == .windows) return true;
     const started = Io.Clock.awake.now(io);
     while (true) {
-        if (!job.signal(-pgid, @enumFromInt(0))) return true;
+        if (!job.signal(-pgid, @fromBackingInt(@intCast(0)))) return true;
         if (started.durationTo(Io.Clock.awake.now(io)).toMilliseconds() > ms) return false;
         Process.timeoutOf(20).sleep(io) catch return false;
     }
@@ -2162,10 +2162,10 @@ test "termOfStatus: an exit, a signal, and a stop are each read from a raw wait 
     const exited = job.termOfStatus(7 << 8);
     try testing.expect(exited == .exited and exited.exited == 7);
 
-    const signalled = job.termOfStatus(@intFromEnum(std.posix.SIG.KILL));
+    const signalled = job.termOfStatus(@backingInt(std.posix.SIG.KILL));
     try testing.expect(signalled == .signal and signalled.signal == .KILL);
 
-    const stopped = job.termOfStatus(0x7f | (@as(u32, @intFromEnum(std.posix.SIG.TSTP)) << 8));
+    const stopped = job.termOfStatus(0x7f | (@as(u32, @backingInt(std.posix.SIG.TSTP)) << 8));
     try testing.expect(stopped == .stopped and stopped.stopped == .TSTP);
 }
 

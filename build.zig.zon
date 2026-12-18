@@ -2,31 +2,31 @@
     .name = .mox,
     .version = "0.14.0",
     .fingerprint = 0x3f50f07a66b54f5,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .toml = .{
-            .url = "https://github.com/sakakibara/toml-zig/archive/refs/tags/v0.6.0.tar.gz",
-            .hash = "toml-0.6.0-L7MJe3OzCwA3XOqr_osjlm3RKU-wMgeeap3oKpgdfuYw",
+            .url = "https://github.com/sakakibara/toml-zig/archive/refs/tags/v0.7.1.tar.gz",
+            .hash = "toml-0.7.1-L7MJe2ZUDAAJcGSFuc8m41W4-48mqfniI9WIJeBVIThG",
         },
         .json = .{
-            .url = "https://github.com/sakakibara/json-zig/archive/refs/tags/v0.3.0.tar.gz",
-            .hash = "json-0.3.0-YtF7JetzBwAFwsuTXCOdDJweONb0496nU39LEU8EC1rk",
+            .url = "https://github.com/sakakibara/json-zig/archive/refs/tags/v0.5.1.tar.gz",
+            .hash = "json-0.5.1-YtF7JRpNCQBdTL7h4Jil0ehssZYTjl6swidRUWIFrEaL",
         },
         .yaml = .{
-            .url = "https://github.com/sakakibara/yaml-zig/archive/refs/tags/v0.5.1.tar.gz",
-            .hash = "yaml-0.5.1-MIhruG1tDQDxdYRLkNeEhP7i6qStuGzCPIoHbp9H4k2M",
+            .url = "https://github.com/sakakibara/yaml-zig/archive/refs/tags/v0.7.0.tar.gz",
+            .hash = "yaml-0.7.0-MIhruA_VDQBnECE0-KzPp0E373xmnhWPLLcqmgz98nbu",
         },
         .cli = .{
-            .url = "https://github.com/sakakibara/cli-zig/archive/refs/tags/v0.3.0.tar.gz",
-            .hash = "cli-0.3.0-xmo03wjtBABDlKZlNQdlehkrYXuXAf_hkEjFB0QrRAC3",
+            .url = "https://github.com/sakakibara/cli-zig/archive/refs/tags/v0.4.1.tar.gz",
+            .hash = "cli-0.4.1-xmo03379BADpsgujAxU97HBkiWpdMrlAy3B5X_GqVxnw",
         },
         .env = .{
-            .url = "https://github.com/sakakibara/env-zig/archive/refs/tags/v0.2.1.tar.gz",
-            .hash = "env-0.2.1-sTEXssiOAACFP4MSdU4PdaA1p4FT7zdliMFEMZEJVG2x",
+            .url = "https://github.com/sakakibara/env-zig/archive/refs/tags/v0.3.0.tar.gz",
+            .hash = "env-0.3.0-sTEXskSTAADfNfqIW4xy9teqxpMqGfF3_-rMbt2PH389",
         },
         .ini = .{
-            .url = "https://github.com/sakakibara/ini-zig/archive/refs/tags/v0.6.0.tar.gz",
-            .hash = "ini-0.6.0-_bxUWeOKCgDikWyXc6ko8PfMlhdd2qWB3jhAKxj3aGrG",
+            .url = "https://github.com/sakakibara/ini-zig/archive/refs/tags/v0.7.0.tar.gz",
+            .hash = "ini-0.7.0-_bxUWfWMCgBAiIOcT98rKBCiFXhFXPrBWBOolbyPm-bB",
         },
     },
     .paths = .{

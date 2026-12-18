@@ -93,7 +93,7 @@ fn linuxStatIdentity(z: [*:0]const u8, flags: u32) ?Identity {
     }
     // Larger than any of those targets' `struct stat`.
     var buf: [256]u8 align(8) = undefined;
-    const rc = linux.syscall4(.fstatat64, @as(usize, @bitCast(@as(isize, linux.AT.FDCWD))), @intFromPtr(z), @intFromPtr(&buf), flags);
+    const rc = linux.syscall4(.newfstatat, @as(usize, @bitCast(@as(isize, linux.AT.FDCWD))), @intFromPtr(z), @intFromPtr(&buf), flags);
     if (linux.errno(rc) != .SUCCESS) return null;
     const words: *const [2]u64 = @ptrCast(&buf);
     return .{ .device = linuxDevice(words[0]), .inode = words[1] };

@@ -651,7 +651,7 @@ test "generation: a newer version is reported, and a path with no part, no kind,
     var why: Unread = .malformed;
     try std.testing.expectError(error.Malformed, parse(a, "{\"v\":3,\"id\":\"x\"}", &why));
     try std.testing.expectEqual(@as(i128, 3), why.newer);
-    const part = "\"part\":\"" ++ "0" ** 64 ++ "\"";
+    const part = "\"part\":\"" ++ &@as([64]u8, @splat('0')) ++ "\"";
     for ([_][]const u8{ "{\"kind\":\"file\"," ++ part ++ "}", "{\"kind\":\"file\",\"link\":{\"target\":\"/t\"}," ++ part ++ "}", "{\"kind\":\"link\",\"link\":{\"target\":\"/t\"}}", "{\"link\":{\"target\":\"/t\"}," ++ part ++ "}" }) |entry| {
         try std.testing.expectError(error.Malformed, parse(a, try std.fmt.allocPrint(a, "{{\"v\":2,\"id\":\"x\",\"kind\":\"apply\",\"run_kind\":\"apply\",\"paths\":{{\"/p\":{s}}}}}", .{entry}), &why));
         try std.testing.expect(why == .malformed);

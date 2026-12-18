@@ -18,9 +18,7 @@
 //! Two vehicles share one step engine: a deterministic loop over a fixed set of
 //! seeded sequences that runs on every `zig build test` (so CI exercises it on
 //! all platforms), and a Smith fuzz target that derives sequences from bytes and
-//! runs as a bounded smoke check under `zig build fuzz`. Continuous fuzzing is
-//! unavailable: under Zig 0.16.0 `--fuzz` fails to compile the shipped test
-//! runner. The deterministic sweep is a fixed regression sample; the space
+//! runs as a bounded smoke check under `zig build fuzz`. The deterministic sweep is a fixed regression sample; the space
 //! itself was swept far wider (tens of thousands of applies) during
 //! development and stayed invariant-clean.
 

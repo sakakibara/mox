@@ -192,7 +192,7 @@ test "fetchVerified: an allocator that ran out is not a download that failed" {
 
     // The download succeeded and the bytes are on disk; only reading them
     // back runs out of memory, which is nothing the network did.
-    const body = "#" ** 8192;
+    const body = &@as([8192]u8, @splat('#'));
     var fake: exec.Fake = .{ .arena = a, .entries = &.{
         .{ .argv = "curl -fsSL -o", .match = .prefix, .stdout = body, .write_after = "-o", .io = io },
     } };

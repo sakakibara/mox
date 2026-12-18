@@ -32,7 +32,7 @@ fn isSymlink(io: Io, path: []const u8) bool {
 
 fn chmod(io: Io, a: std.mem.Allocator, path: []const u8, mode: u32) !void {
     _ = io;
-    const z = try a.dupeZ(u8, path);
+    const z = try a.dupeSentinel(u8, path, 0);
     _ = std.c.chmod(z.ptr, @intCast(mode));
 }
 

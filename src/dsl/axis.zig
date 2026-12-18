@@ -299,7 +299,7 @@ test "evaluate: an over-256-byte multi-value binding still matches" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const long = "x" ** 300;
+    const long = &@as([300]u8, @splat('x'));
     const expr = try parseString(a, "env=" ++ long);
     var b = std.StringHashMap([]const u8).init(a);
     var b_r: Resolver = .{ .live = &.{ .bindings = &b } };

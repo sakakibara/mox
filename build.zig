@@ -44,7 +44,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true, // for std.c.chmod (no portable Zig wrapper in 0.16)
+        .link_libc = true, // for std.c.chmod
     });
     lib_mod.addImport("toml", toml_mod);
     lib_mod.addImport("json", json_mod);
@@ -76,7 +76,7 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
     const run_step = b.step("run", "Run mox");
     run_step.dependOn(&run_cmd.step);
 
@@ -178,7 +178,7 @@ pub fn build(b: *std.Build) void {
     apply_tests_mod.addImport("json", json_mod);
     // The source scans read src/ from the checkout, wherever the test runs.
     const source_options = b.addOptions();
-    source_options.addOption([]const u8, "src_dir", b.pathFromRoot("src"));
+    source_options.addOptionPathUntracked("src_dir", b.path("src"));
     apply_tests_mod.addOptions("source_options", source_options);
     const apply_tests = b.addTest(.{ .root_module = apply_tests_mod });
     test_step.dependOn(&b.addRunArtifact(apply_tests).step);
@@ -373,9 +373,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(prune_prop_tests).step);
 
     // Fuzz targets at tests/fuzz_test.zig. Run once as smoke tests under the
-    // normal test step and under `zig build fuzz`. Continuous fuzzing is
-    // unavailable: under Zig 0.16.0 `--fuzz` fails to compile the shipped
-    // test runner.
+    // normal test step and under `zig build fuzz`.
     const fuzz_tests_mod = b.createModule(.{
         .root_source_file = b.path("tests/fuzz_test.zig"),
         .target = target,

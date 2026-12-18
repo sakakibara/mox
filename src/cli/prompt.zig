@@ -12,6 +12,7 @@
 //! callers do all writes after all prompts, an abort writes nothing.
 
 const std = @import("std");
+const testutil = @import("../testutil.zig");
 
 const Io = std.Io;
 
@@ -237,7 +238,7 @@ test "ask: blank-line no-progress input is bounded, then aborts" {
     var out_aw: Io.Writer.Allocating = .init(testing.allocator);
     defer out_aw.deinit();
     // No default in the middle of a stream of garbage tokens that never match.
-    const garbage = "zzz\n" ** (max_ask_attempts + 5);
+    const garbage = testutil.repeat("zzz\n", max_ask_attempts + 5);
     var input = Io.Reader.fixed(garbage);
     // default_index picks the default only on EMPTY input; "zzz" is non-empty
     // and never matches, so attempts exhaust and it aborts.
@@ -267,7 +268,7 @@ test "ask: ? never counts toward max_ask_attempts" {
 
     // Well past the attempt bound if "?" consumed attempts; a real answer
     // still lands because it never does.
-    const scripted = "?\n" ** (max_ask_attempts + 5) ++ "y\n";
+    const scripted = testutil.repeat("?\n", max_ask_attempts + 5) ++ "y\n";
     var input = Io.Reader.fixed(scripted);
     const outcome = try ask(.interactive, &choices, 0, "> ", &input, &out_aw.writer);
     try testing.expectEqual(Outcome{ .chosen = 0 }, outcome);

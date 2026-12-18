@@ -175,7 +175,7 @@ test "encoder: a YAML plain value is judged by the whole scalar it lands in" {
         .{ "l: [", "a:b", "]\n" },
         .{ "l: [", "x?y", "]\n" },
         .{ "l: [x", "?", "y]\n" },
-        .{ "", "k" ** 1025, ": v\n" },
+        .{ "", &@as([1025]u8, @splat('k')), ": v\n" },
     }) |c| try std.testing.expect(try yamlRefused(c[0], c[1], c[2]));
     for ([_][3][]const u8{
         .{ "key: ", "en_US.UTF-8", "\n" },
@@ -188,7 +188,7 @@ test "encoder: a YAML plain value is judged by the whole scalar it lands in" {
         .{ "key: abc ", "", "\n" },
         .{ "key: abc ", "", " # c\n" },
         .{ "key: ", "?x", "\n" },
-        .{ "", "k" ** 1024, ": v\n" },
-        .{ "key: ", "k" ** 1025, "\n" },
+        .{ "", &@as([1024]u8, @splat('k')), ": v\n" },
+        .{ "key: ", &@as([1025]u8, @splat('k')), "\n" },
     }) |c| try std.testing.expect(!try yamlRefused(c[0], c[1], c[2]));
 }

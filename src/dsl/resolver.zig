@@ -241,7 +241,7 @@ test "override: a multi-value axis over-256-byte value still matches through the
     defer inner_map.deinit();
     const inner: Resolver = .{ .live = &.{ .bindings = &inner_map } };
 
-    const long = "/" ** 300;
+    const long = &@as([300]u8, @splat('/'));
     var over_map = std.StringHashMap([]const u8).init(std.testing.allocator);
     defer over_map.deinit();
     try over_map.put("path=" ++ long, "1");

@@ -375,8 +375,8 @@ pub fn osAxisValue(os_tag: std.Target.Os.Tag) []const u8 {
 /// actually compared against; shared by `mox doctor`'s repo-wide sweep and
 /// `mox apply`'s whole-file-gate advisory.
 pub fn isValidOsValue(v: []const u8) bool {
-    inline for (@typeInfo(std.Target.Os.Tag).@"enum".fields) |f| {
-        if (std.mem.eql(u8, v, osAxisValue(@enumFromInt(f.value)))) return true;
+    inline for (@typeInfo(std.Target.Os.Tag).@"enum".field_values) |value| {
+        if (std.mem.eql(u8, v, osAxisValue(@fromBackingInt(@intCast(value))))) return true;
     }
     return false;
 }
@@ -384,8 +384,8 @@ pub fn isValidOsValue(v: []const u8) bool {
 /// True when `v` names a real zig `Cpu.Arch` tag: the closed set an `arch=`
 /// literal is ever actually compared against.
 pub fn isValidArchValue(v: []const u8) bool {
-    inline for (@typeInfo(std.Target.Cpu.Arch).@"enum".fields) |f| {
-        if (std.mem.eql(u8, v, f.name)) return true;
+    inline for (@typeInfo(std.Target.Cpu.Arch).@"enum".field_names) |name| {
+        if (std.mem.eql(u8, v, name)) return true;
     }
     return false;
 }

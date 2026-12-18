@@ -12,6 +12,7 @@
 //! terminates the direct child, and nothing else here does anything.
 
 const std = @import("std");
+const testutil = @import("../testutil.zig");
 const builtin = @import("builtin");
 
 const Io = std.Io;
@@ -376,7 +377,7 @@ pub fn dieOf(sig: std.posix.SIG) noreturn {
         _ = std.c.pthread_sigmask(std.posix.SIG.UNBLOCK, &only, &only);
         std.posix.raise(sig) catch {};
     }
-    std.process.exit(128 + @as(u8, @intCast(@intFromEnum(sig))));
+    std.process.exit(128 + @as(u8, @intCast(@backingInt(sig))));
 }
 
 /// What a child is doing at this instant, without blocking.
@@ -568,7 +569,7 @@ pub fn spawnForeground(
     const owner = PosixTerminal.heldOwner() orelse return null;
 
     const argv_buf = try arena.allocSentinel(?[*:0]const u8, argv.len, null);
-    for (argv, 0..) |arg, i| argv_buf[i] = (try arena.dupeZ(u8, arg)).ptr;
+    for (argv, 0..) |arg, i| argv_buf[i] = (try arena.dupeSentinel(u8, arg, 0)).ptr;
     const process_environ = std.Io.Threaded.global_single_threaded.environ.process_environ;
     const envp = if (environ_map) |m|
         try m.createPosixBlock(arena, .{ .zig_progress_fd = -1 })
@@ -607,19 +608,19 @@ pub fn spawnForeground(
             .close => _ = std.c.close(std.posix.STDIN_FILENO),
             .file => |fd| if (std.c.dup2(fd, std.posix.STDIN_FILENO) < 0) childFail(report, std.c._errno().*),
         }
-        var last: c_int = @intFromEnum(std.posix.E.NOENT);
+        var last: c_int = @backingInt(std.posix.E.NOENT);
         var denied = false;
         for (candidates) |path| {
             _ = std.c.execve(path, argv_buf.ptr, envp.slice.ptr);
             const e = std.c._errno().*;
-            switch (@as(std.posix.E, @enumFromInt(e))) {
+            switch (@as(std.posix.E, @fromBackingInt(@intCast(e)))) {
                 .ACCES => denied = true,
                 .NOENT, .NOTDIR => {},
                 else => childFail(report, e),
             }
             last = e;
         }
-        childFail(report, if (denied) @intFromEnum(std.posix.E.ACCES) else last);
+        childFail(report, if (denied) @backingInt(std.posix.E.ACCES) else last);
     }
     if (forked > 0) {
         // The parent's half: the group exists whichever side runs first, and
@@ -657,7 +658,7 @@ pub fn spawnForeground(
             }
             signals.release();
             _ = PosixTerminal.setForeground(std.posix.STDIN_FILENO, owner);
-            return execError(@enumFromInt(f.errno));
+            return execError(@fromBackingInt(@intCast(f.errno)));
         },
         .ended => |term| {
             signals.release();
@@ -695,7 +696,7 @@ pub fn awaitExec(pid: std.posix.pid_t, fd: std.posix.fd_t) ExecOutcome {
                 continue;
             }
             if (rc == 0) return .execed;
-            if (std.c._errno().* != @intFromEnum(std.posix.E.INTR)) return .execed;
+            if (std.c._errno().* != @backingInt(std.posix.E.INTR)) return .execed;
         }
         var raw: c_int = undefined;
         const rc = std.c.waitpid(pid, &raw, std.c.W.UNTRACED | std.c.W.NOHANG);
@@ -717,7 +718,7 @@ pub fn awaitExec(pid: std.posix.pid_t, fd: std.posix.fd_t) ExecOutcome {
 fn reap(pid: std.posix.pid_t) void {
     var raw: c_int = undefined;
     while (std.c.waitpid(pid, &raw, 0) < 0) {
-        if (std.c._errno().* != @intFromEnum(std.posix.E.INTR)) return;
+        if (std.c._errno().* != @backingInt(std.posix.E.INTR)) return;
     }
 }
 
@@ -730,9 +731,10 @@ fn childFail(fd: std.posix.fd_t, errno: c_int) noreturn {
     std.c._exit(127);
 }
 
-/// The error `std.process.spawn` raises for the same failed exec (its
-/// `posixExecvPath`, Zig 0.16), so a report reads the same whichever way the
-/// child was launched.
+/// The error `std.process.spawn` raises for the same failed exec on Linux
+/// (its `posixExecveat`, Zig 0.17), so a report reads the same whichever way
+/// the child was launched; on macOS, where it uses posix_spawn, the common
+/// failures (not found, access denied, not executable) read the same.
 fn execError(e: std.posix.E) anyerror {
     return switch (e) {
         .@"2BIG" => error.SystemResources,
@@ -777,7 +779,7 @@ fn pathOf(arena: std.mem.Allocator, environ: std.process.Environ) []const u8 {
 pub fn programCandidates(arena: std.mem.Allocator, name: []const u8, path: []const u8) ![]const [*:0]const u8 {
     var out: std.ArrayList([*:0]const u8) = .empty;
     if (std.mem.indexOfScalar(u8, name, '/') != null) {
-        try out.append(arena, try arena.dupeZ(u8, name));
+        try out.append(arena, try arena.dupeSentinel(u8, name, 0));
         return out.toOwnedSlice(arena);
     }
     var dirs = std.mem.tokenizeScalar(u8, path, ':');
@@ -887,7 +889,7 @@ const testing = std.testing;
 fn groupGone(io: Io, pgid: std.posix.pid_t, ms: i64) bool {
     const started = Io.Clock.awake.now(io);
     while (started.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < ms) {
-        if (!signal(-pgid, @enumFromInt(0))) return true;
+        if (!signal(-pgid, @fromBackingInt(@intCast(0)))) return true;
         const step: Io.Timeout = .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(10), .clock = .awake } };
         step.sleep(io) catch return false;
     }
@@ -919,7 +921,7 @@ test "stageNote: what a run ended by a signal has left to say reaches standard e
 
     // A batch too long for the buffer is cut, not dropped: which install was
     // running is the first thing in the line and survives either way.
-    const long = "mox apply: interrupted installing brew:" ++ (" ripgrep," ** 200);
+    const long = "mox apply: interrupted installing brew:" ++ testutil.repeat(" ripgrep,", 200);
     stageNote(long);
     try testing.expectEqual(@as(usize, note_buf.len), stagedNote().len);
     try testing.expect(std.mem.startsWith(u8, stagedNote(), "mox apply: interrupted installing brew:"));
@@ -1034,13 +1036,13 @@ test "awaitExec: a failed exec is its errno, with the child left to reap" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     const pid = std.c.fork();
-    if (pid == 0) childFail(pipe[1], @intFromEnum(std.posix.E.NOENT));
+    if (pid == 0) childFail(pipe[1], @backingInt(std.posix.E.NOENT));
     try testing.expect(pid > 0);
     _ = std.c.close(pipe[1]);
     defer _ = std.c.close(pipe[0]);
     const outcome = awaitExec(pid, pipe[0]);
     try testing.expect(outcome == .failed);
-    try testing.expectEqual(@as(c_int, @intFromEnum(std.posix.E.NOENT)), outcome.failed.errno);
+    try testing.expectEqual(@as(c_int, @backingInt(std.posix.E.NOENT)), outcome.failed.errno);
     if (!outcome.failed.reaped) reap(pid);
     try testing.expectEqual(error.FileNotFound, execError(.NOENT));
 }
@@ -1070,7 +1072,7 @@ fn inPtySession(a: std.mem.Allocator, io: Io, input: []const u8, body: *const fn
     if (pty.grantpt(master) != 0 or pty.unlockpt(master) != 0) return error.SkipZigTest;
     _ = std.c.fcntl(master, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
     _ = std.c.fcntl(master, std.c.F.SETFL, std.c.fcntl(master, std.c.F.GETFL) | @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true })));
-    const slave = try a.dupeZ(u8, std.mem.span(pty.ptsname(master) orelse return error.SkipZigTest));
+    const slave = try a.dupeSentinel(u8, std.mem.span(pty.ptsname(master) orelse return error.SkipZigTest), 0);
     // Held open so the typed-ahead line has a terminal to wait in.
     const held = std.c.open(slave.ptr, .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true });
     if (held < 0) return error.SkipZigTest;

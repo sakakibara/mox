@@ -9923,7 +9923,7 @@ test "rowSplits: enumeration stops at its limit, having visited only states on t
     const a = arena.allocator();
     // Four fields joined by commas against fourteen commas: 364 splits.
     const pieces = try testPieces(a, &.{ "<f0>", ",", "<f1>", ",", "<f2>", ",", "<f3>" }, &.{ "x", "x", "x", "x" });
-    const line = "," ** 14;
+    const line = &@as([14]u8, @splat(','));
     var visits: usize = 0;
     try testing.expectEqual(@as(usize, 364), (try rowSplits(a, pieces, line, 1000, &visits)).?.len);
     const limit = 8;

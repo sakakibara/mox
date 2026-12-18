@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const mox = @import("../root.zig");
+const testutil = @import("../testutil.zig");
 const style = @import("style.zig");
 const display = @import("display.zig");
 
@@ -585,7 +586,7 @@ test "render: a narrow terminal middle-truncates a kana path into valid UTF-8" {
     defer arena.deinit();
     const a = arena.allocator();
     var units = [_]Unit{
-        .{ .path = "/home/u/.config/" ++ "\u{3075}\u{308a}\u{304c}\u{306a}" ** 6 ++ "/settings.json", .kind = .whole_file, .first_contact = false },
+        .{ .path = "/home/u/.config/" ++ testutil.repeat("\u{3075}\u{308a}\u{304c}\u{306a}", 6) ++ "/settings.json", .kind = .whole_file, .first_contact = false },
     };
     const s = try renderToString(a, &units, .{ .home = test_home, .sty = off, .width = 100 });
     try testing.expect(std.unicode.utf8ValidateSlice(s));

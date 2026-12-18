@@ -29,7 +29,7 @@ fn exists(io: Io, path: []const u8) bool {
 }
 
 fn chmodPath(a: std.mem.Allocator, path: []const u8, mode: u32) !void {
-    const z = try a.dupeZ(u8, path);
+    const z = try a.dupeSentinel(u8, path, 0);
     _ = std.c.chmod(z.ptr, @intCast(mode));
 }
 
@@ -3139,7 +3139,7 @@ const FifoGuard = struct {
     fn start(a: std.mem.Allocator, io: Io, fifo_abs: []const u8) !FifoGuard {
         const done = try a.create(std.atomic.Value(bool));
         done.* = .init(false);
-        const path_z = try a.dupeZ(u8, fifo_abs);
+        const path_z = try a.dupeSentinel(u8, fifo_abs, 0);
         return .{ .done = done, .fut = io.async(fifoRelief, .{ io, path_z.ptr, done }) };
     }
 
@@ -3160,7 +3160,7 @@ test "add: a FIFO is refused as not a regular file, never opened" {
 
     const h = try setup(a, io, &tmp, null);
     const fifo = try h.homePath("pipe.toml");
-    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeZ(u8, fifo), 0o644));
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeSentinel(u8, fifo, 0), 0o644));
     var guard = try FifoGuard.start(a, io, fifo);
     defer guard.stop(io);
 
@@ -3228,7 +3228,7 @@ test "add -r: captures a symlink, reports a FIFO as skipped with a reason" {
     const link = try h.homePath(".config/app/link.conf");
     try Io.Dir.cwd().symLink(io, "a.conf", link, .{});
     const fifo = try h.homePath(".config/app/pipe");
-    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeZ(u8, fifo), 0o644));
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeSentinel(u8, fifo, 0), 0o644));
     var guard = try FifoGuard.start(a, io, fifo);
     defer guard.stop(io);
 
@@ -3266,10 +3266,10 @@ test "apply: a FIFO at a live path is reported, never opened, and the run contin
     try writeRepo(io, &tmp, "repo/src/.config/app.toml", "# mox: own tui\n[tui]\nx = 1\n");
     try writeRepo(io, &tmp, "repo/src/healthy.conf", "fine\n");
     const fifo_whole = try h.homePath(".zshrc");
-    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeZ(u8, fifo_whole), 0o644));
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeSentinel(u8, fifo_whole, 0), 0o644));
     try tmp.dir.createDirPath(io, "home/.config");
     const fifo_partial = try h.homePath(".config/app.toml");
-    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeZ(u8, fifo_partial), 0o644));
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeSentinel(u8, fifo_partial, 0), 0o644));
     var g1 = try FifoGuard.start(a, io, fifo_whole);
     defer g1.stop(io);
     var g2 = try FifoGuard.start(a, io, fifo_partial);
@@ -3300,7 +3300,7 @@ test "status and diff: a FIFO at a live path is an ERROR line, never opened" {
     try writeRepo(io, &tmp, "repo/src/.zshrc", "ok\n");
     try writeRepo(io, &tmp, "repo/src/healthy.conf", "fine\n");
     const fifo = try h.homePath(".zshrc");
-    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeZ(u8, fifo), 0o644));
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeSentinel(u8, fifo, 0), 0o644));
     var guard = try FifoGuard.start(a, io, fifo);
     defer guard.stop(io);
 
@@ -3335,7 +3335,7 @@ test "commit: a FIFO at a recorded live path is manual, never opened, and exits 
     // The applied regular file was replaced by a FIFO out from under mox.
     const live = try h.liveOf(".zshrc");
     try Io.Dir.cwd().deleteFile(io, live);
-    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeZ(u8, live), 0o644));
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeSentinel(u8, live, 0), 0o644));
     var guard = try FifoGuard.start(a, io, live);
     defer guard.stop(io);
 
@@ -3368,7 +3368,7 @@ test "commit: a FIFO at a recorded generator leaf is manual, never opened, and e
 
     const live = try h.liveOf("id-a.inc");
     try Io.Dir.cwd().deleteFile(io, live);
-    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeZ(u8, live), 0o644));
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeSentinel(u8, live, 0), 0o644));
     var guard = try FifoGuard.start(a, io, live);
     defer guard.stop(io);
 
@@ -3395,7 +3395,7 @@ test "commit: a FIFO at a recorded symlink path is manual, never opened, and exi
 
     const live = try h.liveOf("mylink");
     try Io.Dir.cwd().deleteFile(io, live);
-    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeZ(u8, live), 0o644));
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeSentinel(u8, live, 0), 0o644));
     var guard = try FifoGuard.start(a, io, live);
     defer guard.stop(io);
 
@@ -4986,19 +4986,19 @@ fn runOnPty(h: Harness, argv: []const []const u8, input: []const u8, ctrl_c_when
     _ = std.c.fcntl(master, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
     // Nonblocking, so no write or read of the test's can hang it.
     _ = std.c.fcntl(master, std.c.F.SETFL, std.c.fcntl(master, std.c.F.GETFL) | @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true })));
-    const slave = try a.dupeZ(u8, std.mem.span(pty.ptsname(master) orelse return error.SkipZigTest));
+    const slave = try a.dupeSentinel(u8, std.mem.span(pty.ptsname(master) orelse return error.SkipZigTest), 0);
     // Held open across the fork so the line typed ahead has a terminal to
     // wait in; a master with no slave open takes no input on macOS.
     const held = std.c.open(slave.ptr, .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true });
     if (held < 0) return error.SkipZigTest;
     defer _ = std.c.close(held);
 
-    const exe = try a.dupeZ(u8, try builtMox(h));
+    const exe = try a.dupeSentinel(u8, try builtMox(h), 0);
     const argv_buf = try a.allocSentinel(?[*:0]const u8, argv.len + 1, null);
     argv_buf[0] = exe.ptr;
-    for (argv, 1..) |arg, i| argv_buf[i] = (try a.dupeZ(u8, arg)).ptr;
+    for (argv, 1..) |arg, i| argv_buf[i] = (try a.dupeSentinel(u8, arg, 0)).ptr;
     const envp = try h.env.map.createPosixBlock(a, .{});
-    const home = try a.dupeZ(u8, h.home);
+    const home = try a.dupeSentinel(u8, h.home, 0);
 
     // Typed ahead: the terminal holds the line until something reads it.
     if (std.c.write(master, input.ptr, input.len) != input.len) return error.TypeAheadFailed;
@@ -5039,7 +5039,7 @@ fn runOnPty(h: Harness, argv: []const []const u8, input: []const u8, ctrl_c_when
             std.c._exit(99);
         }
         // A death by a signal reads as a shell reports one: 128 + the signal.
-        if (std.c.W.IFSIGNALED(job_status)) std.c._exit(@intCast(128 + @intFromEnum(std.c.W.TERMSIG(job_status))));
+        if (std.c.W.IFSIGNALED(job_status)) std.c._exit(@intCast(128 + @backingInt(std.c.W.TERMSIG(job_status))));
         std.c._exit(if (std.c.W.IFEXITED(job_status)) @intCast(std.c.W.EXITSTATUS(job_status)) else 98);
     }
 

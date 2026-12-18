@@ -136,7 +136,7 @@ test "lock: a daemon a setup script leaves running does not keep the lock" {
     try writeRepo(io, &tmp, "repo/src/.zshrc", "x\n");
     try writeRepo(io, &tmp, "repo/scripts/pre/00-daemon.sh", "#!/bin/sh\nsleep 5 >/dev/null 2>&1 &\n");
     const script = try std.fs.path.join(a, &.{ h.repo, "scripts", "pre", "00-daemon.sh" });
-    const z = try a.dupeZ(u8, script);
+    const z = try a.dupeSentinel(u8, script, 0);
     _ = std.c.chmod(z.ptr, 0o755);
     _ = try h.run(&.{ "mox", "apply" });
     const after = try HeldLock.take(h, "after");
@@ -241,7 +241,7 @@ test "state: an apply that wrote some files and failed others commits what it wr
     try writeRepo(io, &tmp, "repo/src/.good", "g\n");
     // A FIFO at a managed live path fails that file.
     try writeRepo(io, &tmp, "repo/src/.bad", "b\n");
-    const fifo = try a.dupeZ(u8, try h.liveOf(".bad"));
+    const fifo = try a.dupeSentinel(u8, try h.liveOf(".bad"), 0);
     _ = mkfifo(fifo.ptr, 0o644);
     const r = try h.run(&.{ "mox", "apply" });
     try std.testing.expectEqual(@as(u8, 2), r.rc);
@@ -291,7 +291,7 @@ test "state: an apply whose commit finds the state changed exits 2, runs no post
     try writeRepo(io, &tmp, "repo/scripts/pre/00-move.sh", try std.fmt.allocPrint(a, "#!/bin/sh\nprintf '20000101T000000Z\\n' > '{s}'\n", .{current}));
     try writeRepo(io, &tmp, "repo/scripts/post/00-mark.sh", try std.fmt.allocPrint(a, "#!/bin/sh\ntouch '{s}'\n", .{marker}));
     for ([_][]const u8{ "pre/00-move.sh", "post/00-mark.sh" }) |rel| {
-        const z = try a.dupeZ(u8, try std.fs.path.join(a, &.{ h.repo, "scripts", rel }));
+        const z = try a.dupeSentinel(u8, try std.fs.path.join(a, &.{ h.repo, "scripts", rel }), 0);
         _ = std.c.chmod(z.ptr, 0o755);
     }
     const r = try h.run(&.{ "mox", "apply" });
@@ -1059,7 +1059,7 @@ test "readers: a reader holding its lock across commits keeps the generation and
 }
 
 fn chmodPath(a: std.mem.Allocator, path: []const u8, mode: u32) !void {
-    const z = try a.dupeZ(u8, path);
+    const z = try a.dupeSentinel(u8, path, 0);
     _ = std.c.chmod(z.ptr, @intCast(mode));
 }
 
@@ -2427,7 +2427,7 @@ test "remove --purge: a FIFO at the live path is removed without being read, and
     try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
     const live = try h.liveOf(".cfg");
     try Io.Dir.cwd().deleteFile(io, live);
-    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeZ(u8, live), 0o644));
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeSentinel(u8, live, 0), 0o644));
     var watch = try Watchdog.start(io, 120);
     defer watch.stop();
     const r = try h.runIn(h.home, &.{ "mox", "remove", "--purge", ".cfg" });
