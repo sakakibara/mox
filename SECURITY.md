@@ -4,7 +4,8 @@
 
 | Version | Zig | Security and data-loss fixes |
 | --- | --- | --- |
-| 0.14.x | 0.16 | Yes |
+| 0.15.x | 0.17 | Yes |
+| 0.14.x | 0.16 | Yes, through the date in the README's [Compatibility](README.md#compatibility) section |
 | 0.13.x | 0.16 | Yes, through the date in the README's [Compatibility](README.md#compatibility) section |
 | 0.12.x | 0.16 | Yes, through the date in the README's [Compatibility](README.md#compatibility) section |
 | Earlier | | No |
