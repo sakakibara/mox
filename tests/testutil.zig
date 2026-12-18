@@ -227,10 +227,19 @@ pub fn editCurrent(h: Harness, edit: *const fn (std.mem.Allocator, *mox.state.ge
     try mox.state.recovery.writeGeneration(h.a, h.io, store, g);
 }
 
-/// `out` with the random name of the harness's temporary directory written
-/// as `<tmp>`, so a short needle cannot match a path in it by chance.
-pub fn withoutTmpName(h: Harness, out: []const u8) ![]const u8 {
-    return std.mem.replaceOwned(u8, h.a, out, std.fs.path.basename(h.root), "<tmp>");
+/// `out` with the harness's temporary directory written as `<tmp>`, its full
+/// path in either separator and then its random name, so a short needle
+/// cannot match a path in it by chance, wherever the checkout lives.
+pub fn withoutTmpPath(h: Harness, out: []const u8) ![]const u8 {
+    const spellings = [_][]const u8{
+        h.root,
+        try std.mem.replaceOwned(u8, h.a, h.root, "\\", "/"),
+        try std.mem.replaceOwned(u8, h.a, h.root, "/", "\\"),
+        std.fs.path.basename(h.root),
+    };
+    var s = out;
+    for (spellings) |p| s = try std.mem.replaceOwned(u8, h.a, s, p, "<tmp>");
+    return s;
 }
 
 /// True when `e`, walked from a state directory, is the copy of the running
