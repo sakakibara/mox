@@ -4,12 +4,13 @@ All notable changes to mox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.15.0] - 2026-12-18
 
 ### Changed
 - BREAKING: building mox from source requires Zig 0.17.0
   (`minimum_zig_version`), and release binaries are built with it. On
-  Zig 0.16, stay on 0.14.x.
+  Zig 0.16, stay on 0.14.x; the README's Compatibility section gives its
+  support dates.
 - `mox doctor` no longer reports the `os=` values `wiiu`, `switch`,
   `gba`, `psx`, `tios` and `ashetos` or the `arch=` values `ez80`,
   `m88k` and `spork8`, which Zig 0.17 adds, as `bad-axis-value`
@@ -2114,6 +2115,7 @@ Nothing about a machine is recorded outside it.
   contradictory or mistyped whole-file gate.
 - Single-writer lock on mutating commands.
 
+[0.15.0]: https://github.com/sakakibara/mox/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/sakakibara/mox/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/sakakibara/mox/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/sakakibara/mox/compare/v0.12.4...v0.13.0

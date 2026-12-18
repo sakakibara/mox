@@ -64,11 +64,13 @@ To build from source instead (requires Zig 0.17.0): `zig build`.
 
 - **Zig:** mox builds with Zig 0.17 (`minimum_zig_version = 0.17.0`), and
   release binaries are built with Zig 0.17.0.
+- **0.14.x** (Zig 0.16): security and data-loss fixes through 2027-03-18,
+  released as patches from a `v0.14.x` branch.
 - **0.13.x:** security and data-loss fixes through 2027-01-20, released as
   patches from a `v0.13.x` branch.
 - **0.12.x:** security and data-loss fixes through 2027-01-19, released as
   patches from a `v0.12.x` branch.
-- Either date moves earlier only with 90 days' notice in this section.
+- Each date moves earlier only with 90 days' notice in this section.
 - **Pull requests:** against `main`.
 - **Versioning:** semantic versioning. Before 1.0, a minor release (0.y.0)
   may break and a patch (0.y.z) never does. Breaking changes are listed
