@@ -4,6 +4,52 @@ All notable changes to mox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- BREAKING: building mox from source requires Zig 0.17.0
+  (`minimum_zig_version`), and release binaries are built with it. On
+  Zig 0.16, stay on 0.14.x.
+- `mox doctor` no longer reports the `os=` values `wiiu`, `switch`,
+  `gba`, `psx`, `tios` and `ashetos` or the `arch=` values `ez80`,
+  `m88k` and `spork8`, which Zig 0.17 adds, as `bad-axis-value`
+  advisories, and `mox apply` no longer warns about a whole-file gate
+  that names one.
+
+### Upgrading
+- Building from source needs Zig 0.17.0; on Zig 0.16, build 0.14.x.
+  Installing a release binary, by the install script or `mox upgrade`,
+  needs no Zig.
+
+### Fixed
+- A command's `--help` lists each positional argument's help text under
+  `Args:`, and `mox __schema` gives it as `help` on the argument's
+  entry; both dropped it.
+- A TOML file composed from more than one layer, or a partially owned
+  TOML key, holding a string of 60 or more bytes with a newline and
+  either a DEL character or a run of four or more `"` is written;
+  `mox apply`, `mox status` and `mox export` reported the file as
+  `ERROR` (`DEL in string` or `expected newline`, or `invariant check
+  failed` for an owned key) and wrote nothing.
+- mox reads a TOML file holding an inline table with both a dotted key
+  and a quoted key containing a dot (`x = { a.b = 1, "a.b" = 2 }`); a
+  source failed with `cannot redefine inline key`, and the live file of
+  a partially owned target with `does not parse as toml`.
+- `mox apply` writes the owned keys of a partially owned TOML file whose
+  live file holds a dotted key inside an inline table
+  (`x = { a.b = 1 }`), and masks its secret values in the snapshot; it
+  failed with an empty `ERROR` line. `mox commit` routes an edit to a
+  TOML layer holding such a key; it reported the edit as manual
+  (`cannot hold this key`).
+- `mox commit` writes CRLF on every line it adds to a TOML layer whose
+  lines end with CRLF, including the end of a last line that had none;
+  it wrote LF.
+- `mox commit` adds a key to a TOML table that a layer defines only
+  through dotted keys (`server.host = "a"`) as one more dotted key, and
+  a layer's first top-level key on a line of its own before the first
+  table header. Neither was committed: mox reported the first as manual
+  (`cannot hold this key`) and refused the second.
+
 ## [0.14.0] - 2026-10-20
 
 ### Added

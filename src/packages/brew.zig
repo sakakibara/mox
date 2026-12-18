@@ -856,7 +856,7 @@ pub const Brew = struct {
         var keep: std.ArrayList(Row) = .empty;
         for (rows) |row| {
             const kind = try kindOf(row);
-            const slot = @intFromEnum(kind);
+            const slot = @backingInt(kind);
             if (!asked[slot]) {
                 asked[slot] = true;
                 try self.resolveNames(arena, kind, rows, &resolved[slot], elevated);

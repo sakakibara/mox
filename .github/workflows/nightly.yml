@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZIG_VERSION: "0.16.0"
+  ZIG_VERSION: "0.17.0"
 
 jobs:
   backends:
@@ -108,10 +108,8 @@ jobs:
 
   fuzz:
     # Nightly, or dispatched by hand. Exercises the fuzz targets (tests/fuzz_test.zig) under a
-    # wall-clock bound. Continuous fuzzing (`zig build fuzz --fuzz`) is gated
-    # on an upstream Zig 0.16.0 test-runner fix; until then this runs the
-    # targets as bounded smoke checks so a regression that crashes them fails
-    # the nightly rather than hanging.
+    # wall-clock bound, as bounded smoke checks so a regression that crashes
+    # them fails the nightly rather than hanging.
     runs-on: ubuntu-latest
     permissions: {contents: read}
     timeout-minutes: 20

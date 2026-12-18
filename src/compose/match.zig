@@ -122,7 +122,7 @@ test "matches: a multi-value axis with an over-256-byte value still matches" {
     var b = std.StringHashMap([]const u8).init(std.testing.allocator);
     var b_r: Resolver = .{ .live = &.{ .bindings = &b } };
     defer b.deinit();
-    const long = "/" ** 300; // e.g. a deep `path=` axis value
+    const long = &@as([300]u8, @splat('/')); // e.g. a deep `path=` axis value
     const key = "path=" ++ long;
     try b.put(key, "1");
     const t = AxisTuple{ .pairs = &.{.{ .name = "path", .value = long }} };

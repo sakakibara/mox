@@ -267,7 +267,7 @@ const Op = struct {
     /// Insertions at one place, whose order matters.
     fn gkey(o: Op) [4]u32 {
         return switch (o.kind) {
-            .bins => .{ 0, o.pos, @intFromEnum(o.slot.cont), o.slot.sub },
+            .bins => .{ 0, o.pos, @backingInt(o.slot.cont), o.slot.sub },
             .rowins => .{ 1, o.d, o.pos, 0 },
             else => .{ 2, o.e, o.pi, 0 },
         };
@@ -548,7 +548,7 @@ fn applySrc(a: Allocator, lay: Lay, ops: []const Op) !State {
         }.f;
         const flush = struct {
             fn f(al: Allocator, l: Lay, cont: Cont, s: *const std.array_hash_map.Auto(Key, std.ArrayList([]const u8)), out: *std.ArrayList(Item), g_: *u32, k_: *u32, g: u32, k: u32) !void {
-                const ccc: u8 = @intFromEnum(cont);
+                const ccc: u8 = @backingInt(cont);
                 while (g_.* < g or (g_.* == g and k_.* <= k)) {
                     if (s.get(.{ .g = g_.*, .c = ccc, .sub = @intCast(k_.*) })) |texts| {
                         for (texts.items) |t| try out.append(al, .{ .lit = .{ .id = newId(), .text = t } });
@@ -586,7 +586,7 @@ fn applySrc(a: Allocator, lay: Lay, ops: []const Op) !State {
         }
         const n: u32 = @intCast(E.len);
         try flush(a, lay, c, &slots, &o, &sg, &sk, n, nm(lay, c, n));
-        built[@intFromEnum(c)] = try o.toOwnedSlice(a);
+        built[@backingInt(c)] = try o.toOwnedSlice(a);
     }
 
     const data = try a.alloc([]const Row, lay.st.data.len);
@@ -1169,10 +1169,10 @@ fn runLayout(gpa: Allocator, io: Io, sw: Sweep, st: State, budget: *Budget, seen
             try Io.Dir.cwd().writeFile(io, .{ .sub_path = live_path, .data = live });
             const res = switch (mode) {
                 .yes => try hr.run(&.{ "mox", "commit", "--yes", "--color=never" }),
-                .decline_splits, .first_contact => try hr.runWithInput(&.{ "mox", "commit", "--color=never" }, "\n" ** 64),
+                .decline_splits, .first_contact => try hr.runWithInput(&.{ "mox", "commit", "--color=never" }, &@as([64]u8, @splat('\n'))),
                 // `x` splits, `y` accepts, `1` keeps a shared edit universal; each
                 // prompt skips the answers it does not take.
-                .accept_splits => try hr.runWithInput(&.{ "mox", "commit", "--color=never" }, "x\ny\n1\n" ** 64),
+                .accept_splits => try hr.runWithInput(&.{ "mox", "commit", "--color=never" }, testutil.repeat("x\ny\n1\n", 64)),
             };
             const now_state = try readState(ra, io, hr, lay);
             const now = try canon(ra, now_state);

@@ -65,7 +65,7 @@ const Dollar = enum(u8) {
 const Delim = enum(u8) { none, blank, word, sq, dq, esc };
 
 const Heredoc = struct {
-    buf: [max_terminator]u8 = [_]u8{0} ** max_terminator,
+    buf: [max_terminator]u8 = @splat(0),
     len: u8 = 0,
     strip: bool = false,
     quoted: bool = false,
@@ -78,7 +78,7 @@ const Heredoc = struct {
 pub const Tracker = struct {
     dialect: Dialect,
     broken: ?[]const u8 = null,
-    stack: [max_depth]Frame = [_]Frame{.{ .kind = .top }} ** max_depth,
+    stack: [max_depth]Frame = @splat(.{ .kind = .top }),
     depth: u8 = 1,
     escape: bool = false,
     comment: bool = false,
@@ -92,7 +92,7 @@ pub const Tracker = struct {
 
     /// Heredocs whose operator was read; `heredocs[0]` is the one whose
     /// body is being read while `body` is set.
-    heredocs: [max_heredocs]Heredoc = [_]Heredoc{.{}} ** max_heredocs,
+    heredocs: [max_heredocs]Heredoc = @splat(.{}),
     n_heredoc: u8 = 0,
     body: bool = false,
     delim: Delim = .none,
@@ -100,7 +100,7 @@ pub const Tracker = struct {
     // Positional state below: `same` compares it only by direction.
     at_word_start: bool = true,
     cmd_pos: bool = true,
-    word: [5]u8 = [_]u8{0} ** 5,
+    word: [5]u8 = @splat(0),
     word_len: u8 = 0,
     word_cmd: bool = false,
     /// Word boundaries crossed; a value must cross none.
@@ -1001,10 +1001,10 @@ test "heredoc terminator too long" {
     var t = Tracker.init(.posix);
     t.feed("x='");
     try std.testing.expectEqual(types.Encoding.sh_sq, t.context().enc);
-    t.feed("'\ncat <<" ++ "T" ** 65 ++ "\n");
+    t.feed("'\ncat <<" ++ &@as([65]u8, @splat('T')) ++ "\n");
     try std.testing.expect(t.finish() != null);
     try std.testing.expect(t.context().refuse != null);
-    try std.testing.expect(finishOf(.posix, "cat <<" ++ "T" ** 64 ++ "\nx\n" ++ "T" ** 64 ++ "\n") == null);
+    try std.testing.expect(finishOf(.posix, "cat <<" ++ &@as([64]u8, @splat('T')) ++ "\nx\n" ++ &@as([64]u8, @splat('T')) ++ "\n") == null);
 }
 
 test "brace expansion words" {

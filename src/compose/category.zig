@@ -114,7 +114,7 @@ test "detect: a .sh with control bytes far under the binary threshold is B" {
 test "detect: a .sh over the binary threshold is still B, so the extension outranks the sniff" {
     // 60 percent control bytes: the sniff alone would call this Cat C and copy
     // it verbatim, skipping every directive in it.
-    var content = [_]u8{'a'} ** 100;
+    var content: [100]u8 = @splat('a');
     for (content[0..60]) |*b| b.* = 0x1b;
     try std.testing.expectEqual(Category.b, detect(null, "prompt.sh", &content));
 }
@@ -130,31 +130,31 @@ test "detect: no-extension content dense with control bytes is C" {
 }
 
 test "detect: no-extension content with exactly 30 percent control bytes is B" {
-    var content = [_]u8{'a'} ** 100;
+    var content: [100]u8 = @splat('a');
     for (content[0..30]) |*b| b.* = 0x1b;
     try std.testing.expectEqual(Category.b, detect(null, "mystery", &content));
 }
 
 test "detect: no-extension content with 31 percent control bytes is C" {
-    var content = [_]u8{'a'} ** 100;
+    var content: [100]u8 = @splat('a');
     for (content[0..31]) |*b| b.* = 0x1b;
     try std.testing.expectEqual(Category.c, detect(null, "mystery", &content));
 }
 
 test "detect: no-extension content 31 percent tabs is B" {
-    var content = [_]u8{'a'} ** 100;
+    var content: [100]u8 = @splat('a');
     for (content[0..31]) |*b| b.* = '\t';
     try std.testing.expectEqual(Category.b, detect(null, "mystery", &content));
 }
 
 test "detect: no-extension content 31 percent newlines is B" {
-    var content = [_]u8{'a'} ** 100;
+    var content: [100]u8 = @splat('a');
     for (content[0..31]) |*b| b.* = '\n';
     try std.testing.expectEqual(Category.b, detect(null, "mystery", &content));
 }
 
 test "detect: no-extension content 31 percent carriage returns is B" {
-    var content = [_]u8{'a'} ** 100;
+    var content: [100]u8 = @splat('a');
     for (content[0..31]) |*b| b.* = '\r';
     try std.testing.expectEqual(Category.b, detect(null, "mystery", &content));
 }

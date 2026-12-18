@@ -77,7 +77,7 @@ test "Diag: set then capture round-trips; capture null before any set" {
 
 test "Diag: a message the buffer cannot hold keeps its head and is visibly cut" {
     var d: Diag = .{};
-    const long = "x" ** 2000;
+    const long = &@as([2000]u8, @splat('x'));
     d.set("{s}: not executable (chmod +x it)", .{long});
     const got = d.capture().?;
     try std.testing.expectEqual(d.buf.len, got.len);

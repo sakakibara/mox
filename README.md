@@ -58,12 +58,12 @@ the rest, instead of prompting -- a zero-touch bootstrap.
 `MOX_VERSION` pins a release tag; `MOX_BASE_URL` points at a mirror. Update in
 place with `mox upgrade` (it verifies the download against `SHA256SUMS`).
 
-To build from source instead (requires Zig 0.16.0): `zig build`.
+To build from source instead (requires Zig 0.17.0): `zig build`.
 
 ## Compatibility
 
-- **Zig:** mox builds with Zig 0.16 (`minimum_zig_version = 0.16.0`), and
-  release binaries are built with Zig 0.16.0.
+- **Zig:** mox builds with Zig 0.17 (`minimum_zig_version = 0.17.0`), and
+  release binaries are built with Zig 0.17.0.
 - **0.13.x:** security and data-loss fixes through 2027-01-20, released as
   patches from a `v0.13.x` branch.
 - **0.12.x:** security and data-loss fixes through 2027-01-19, released as

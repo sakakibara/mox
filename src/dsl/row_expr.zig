@@ -646,7 +646,7 @@ test "evaluate: axis_with_field matches an over-256-byte field value" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const long = "z" ** 300;
+    const long = &@as([300]u8, @splat('z'));
     var record = std.StringHashMap(data_value.Value).init(a);
     try record.put("when", .{ .string = long });
     var bindings = std.StringHashMap([]const u8).init(a);

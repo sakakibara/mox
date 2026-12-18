@@ -951,7 +951,7 @@ test "load: a file gate and a row gate that will not combine is refused, naming 
     // Each gate parses alone; the parens the combination adds cost depth, so
     // together they do not. Refusing at evaluation time would name neither
     // the file nor the row.
-    const deep = try std.fmt.allocPrint(a, "{s}os=darwin{s}", .{ "(" ** 63, ")" ** 63 });
+    const deep = try std.fmt.allocPrint(a, "{s}os=darwin{s}", .{ &@as([63]u8, @splat('(')), &@as([63]u8, @splat(')')) });
     _ = try axis.parseString(a, deep);
     const text = try std.fmt.allocPrint(a,
         \\backend = "brew"
@@ -983,7 +983,7 @@ test "load: a bootstrap row whose gate will not combine with the file's is refus
     defer arena.deinit();
     const a = arena.allocator();
 
-    const deep = try std.fmt.allocPrint(a, "{s}os=darwin{s}", .{ "(" ** 63, ")" ** 63 });
+    const deep = try std.fmt.allocPrint(a, "{s}os=darwin{s}", .{ &@as([63]u8, @splat('(')), &@as([63]u8, @splat(')')) });
     const text = try std.fmt.allocPrint(a,
         \\backend = "brew"
         \\when = "{s}"
@@ -993,7 +993,7 @@ test "load: a bootstrap row whose gate will not combine with the file's is refus
         \\sha256 = "{s}"
         \\when = "profile=work"
         \\
-    , .{ deep, "0" ** 64 });
+    , .{ deep, &@as([64]u8, @splat('0')) });
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/data/packages/a.toml", .data = text });
     const repo = try tmpAbs(a, io, &tmp.sub_path, "repo");
 

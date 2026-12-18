@@ -410,7 +410,7 @@ test "all: a bootstrap digest that is not 64 hex characters is refused, naming f
     // A 63-character paste and a 64-character one with a non-hex byte: both
     // pass every command that does not fetch, and both fail as a digest
     // mismatch on the one machine that does.
-    for ([_][]const u8{ "0" ** 63, "0" ** 63 ++ "g", "", "sha256:" ++ "0" ** 64 }) |digest| {
+    for ([_][]const u8{ &@as([63]u8, @splat('0')), &@as([63]u8, @splat('0')) ++ "g", "", "sha256:" ++ &@as([64]u8, @splat('0')) }) |digest| {
         var row = bootstrapAt("brew", "data/packages/darwin.toml", 1);
         row.sha256 = digest;
         const m: Manifest = .{ .bootstrap = &.{row} };
@@ -424,7 +424,7 @@ test "all: a bootstrap digest that is not 64 hex characters is refused, naming f
     }
 
     // Either case of the real shape passes.
-    for ([_][]const u8{ "a" ** 64, "A" ** 64 }) |digest| {
+    for ([_][]const u8{ &@as([64]u8, @splat('a')), &@as([64]u8, @splat('A')) }) |digest| {
         var row = bootstrapAt("brew", "data/packages/darwin.toml", 1);
         row.sha256 = digest;
         try all(a, .{ .bootstrap = &.{row} }, registryOf(&.{brew}), null);

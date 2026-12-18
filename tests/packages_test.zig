@@ -6389,7 +6389,7 @@ test "commit: r whose record write fails keeps the row's removal and warns, sayi
     useFake(try brewWith(a, "", "", &.{}));
     // A records directory nothing can be created in: the atomic write's
     // temporary file cannot be made.
-    const dir = try a.dupeZ(u8, try std.fs.path.join(a, &.{ h.state, mox.packages.seen.dir_name }));
+    const dir = try a.dupeSentinel(u8, try std.fs.path.join(a, &.{ h.state, mox.packages.seen.dir_name }), 0);
     try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(dir, 0o555));
     defer _ = std.c.chmod(dir, 0o755);
 
@@ -6418,7 +6418,7 @@ test "apply: a record write that fails names the record and fails nothing" {
     try writeManifest(io, h, a, "darwin.toml", "backend = \"brew\"\n\n[[packages]]\nname = \"fd\"\n\n[[packages]]\nname = \"ripgrep\"\n");
     try writeSeen(h, "brew", testutil.test_identity, &.{"fd"});
     useFake(try brewWith(a, "fd\nripgrep\n", "", &.{}));
-    const dir = try a.dupeZ(u8, try std.fs.path.join(a, &.{ h.state, mox.packages.seen.dir_name }));
+    const dir = try a.dupeSentinel(u8, try std.fs.path.join(a, &.{ h.state, mox.packages.seen.dir_name }), 0);
     try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(dir, 0o555));
     defer _ = std.c.chmod(dir, 0o755);
 

@@ -10,6 +10,7 @@
 //! `max_depth` fails it, as the TOML parser does.
 
 const std = @import("std");
+const testutil = @import("../testutil.zig");
 
 /// Array and inline-table nesting the scan follows: the TOML parser's limit,
 /// so every document that parses also scans.
@@ -523,11 +524,11 @@ test "scan: nesting past the parser's limit fails with NestingTooDeep" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const at_limit = try std.mem.concat(a, u8, &.{ "a = ", "[" ** max_depth, "]" ** max_depth, "\nb = 1\n" });
+    const at_limit = try std.mem.concat(a, u8, &.{ "a = ", &@as([max_depth]u8, @splat('[')), &@as([max_depth]u8, @splat(']')), "\nb = 1\n" });
     try std.testing.expectEqual(@as(usize, 2), (try scan(a, at_limit)).len);
-    const past = try std.mem.concat(a, u8, &.{ "a = ", "[{x = " ** max_depth, "1" });
+    const past = try std.mem.concat(a, u8, &.{ "a = ", testutil.repeat("[{x = ", max_depth), "1" });
     try std.testing.expectError(error.NestingTooDeep, scan(a, past));
-    const unclosed = try std.mem.concat(a, u8, &.{ "a = ", "[" ** (max_depth * 4) });
+    const unclosed = try std.mem.concat(a, u8, &.{ "a = ", &@as([max_depth * 4]u8, @splat('[')) });
     try std.testing.expectError(error.NestingTooDeep, scan(a, unclosed));
     try expectScanFinishes(&.{ at_limit, past, unclosed });
 }
@@ -543,7 +544,7 @@ test "scan: every short text over the syntax characters finishes" {
     var buf: [5]u8 = undefined;
     var len: usize = 1;
     while (len <= buf.len) : (len += 1) {
-        var idx = [_]usize{0} ** 5;
+        var idx: [5]usize = @splat(0);
         outer: while (true) {
             for (idx[0..len], buf[0..len]) |k, *c| c.* = alphabet[k];
             try texts.append(arena.allocator(), try arena.allocator().dupe(u8, buf[0..len]));

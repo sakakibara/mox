@@ -639,7 +639,7 @@ test "idShapeOk: an id that could not be written back as a name is refused" {
     try testing.expect(!idShapeOk("ripgrep bat"));
     try testing.expect(!idShapeOk("ripgrep\tbat"));
     try testing.expect(!idShapeOk("rip\ngrep"));
-    try testing.expect(!idShapeOk("x" ** 257));
+    try testing.expect(!idShapeOk(&@as([257]u8, @splat('x'))));
     // The bytes an id shares with a name: the whole whitespace class, every
     // control byte, and anything that is not UTF-8.
     try testing.expect(!idShapeOk("rip\x0bgrep"));
@@ -682,7 +682,7 @@ test "idShapeOk / nameShapeOk: one class, asserted in both directions" {
         "gnu\x7fmake",
         "gnu\xffmake",
         "\xed\xa0\x80",
-        "x" ** (max_shape_bytes + 1),
+        &@as([max_shape_bytes + 1]u8, @splat('x')),
     };
     for (outside) |s| {
         try testing.expect(!idShapeOk(s));
@@ -694,7 +694,7 @@ test "idShapeOk / nameShapeOk: one class, asserted in both directions" {
         "cask:ghostty",
         "emacs-plus@30",
         "日本語",
-        "x" ** max_shape_bytes,
+        &@as([max_shape_bytes]u8, @splat('x')),
     };
     for (inside) |s| {
         try testing.expect(idShapeOk(s));
