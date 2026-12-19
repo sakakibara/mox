@@ -63,7 +63,7 @@ To build from source instead (requires Zig 0.17.0): `zig build`.
 ## Compatibility
 
 - **Zig:** mox builds with Zig 0.17 (`minimum_zig_version = 0.17.0`), and
-  release binaries are built with Zig 0.17.0.
+  release binaries are built with Zig 0.17.1.
 - **0.14.x** (Zig 0.16): security and data-loss fixes through 2027-03-18,
   released as patches from a `v0.14.x` branch.
 - **0.13.x:** security and data-loss fixes through 2027-01-20, released as
