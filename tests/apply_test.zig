@@ -3029,6 +3029,31 @@ test "status: a generator compose failure reports the error name and failing ite
     try std.testing.expect(std.mem.indexOf(u8, r.out, "nope.toml") != null);
 }
 
+test "status: a symlink compose failure reports the error name and failing item as a regular file's does" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Each failure twice, once as a symlink source and once as a regular
+    // file: a capture naming no machine field, and a `when` with no axis.
+    try put(io, &tmp, "repo/src/caplink", "<machine.nosuch>/target\n");
+    try put(io, &tmp, "repo/src/capfile", "<machine.nosuch>/target\n");
+    try put(io, &tmp, "repo/src/whenlink", "# mox: when\n/tmp/target\n");
+    try put(io, &tmp, "repo/src/whenfile", "# mox: when\n/tmp/target\n");
+    try put(io, &tmp, "repo/.mox/attributes.toml", "[\"caplink\"]\nsymlink = true\n\n[\"whenlink\"]\nsymlink = true\n");
+
+    const c = try cliSetup(a, io, &tmp);
+    const r = try c.run(&.{ "mox", "status" });
+    try std.testing.expectEqual(@as(u8, 1), r.rc);
+    try std.testing.expect(std.mem.indexOf(u8, r.out, try tilde(a, "  ERROR    ~/capfile (compose failed: UnknownMachineField: machine.nosuch)\n")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.out, try tilde(a, "  ERROR    ~/caplink (compose failed: UnknownMachineField: machine.nosuch)\n")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.out, try tilde(a, "  ERROR    ~/whenfile (compose failed: ExpectedAxisName: line 1: when)\n")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.out, try tilde(a, "  ERROR    ~/whenlink (compose failed: ExpectedAxisName: line 1: when)\n")) != null);
+}
+
 // -- generator (`for ... into`) fan-out + prune (data-safety critical) --
 
 /// A generator source at `src/.config/gen.inc` whose body is a single
