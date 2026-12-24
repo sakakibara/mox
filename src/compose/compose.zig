@@ -196,7 +196,7 @@ pub fn resolveAll(
     secrets: catB.SecretCtx,
 ) void {
     for (files) |file| {
-        if (file.head_error.len > 0 or file.create_once or file.is_symlink) continue;
+        if (file.head_error.len > 0 or file.create_once) continue;
         if (catB.composeGenerator(arena, io, file, bindings, machine_state_opt, secrets, null)) |outputs| {
             if (outputs != null) continue;
         } else |_| continue;

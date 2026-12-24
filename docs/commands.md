@@ -894,6 +894,22 @@ path-scoped `mox commit <file>` skips packages entirely.
 Show a unified diff of the composed output against each live file (`--stat`
 for a per-file added/removed summary). A partially owned file diffs its
 canonical owned content only, with secret-bearing keys masked on both sides.
+A symlink source shows the link apply makes as the line `symlink ->
+<target>`, against what it replaces, in one hunk even where the text
+matches: an old link, a file's content (`file (unreadable)` when diff
+cannot read it), or one line naming the kind of any other entry, such as
+`directory`. A file mox wrote before the source became a symlink shows
+so whether apply replaces it, as it does while the file holds what mox
+wrote, or only `apply --overwrite` does, once it is edited. A link
+already in place shows nothing. A link mox planted whose source now
+composes to nothing on this machine, which apply removes, shows as its
+line removed. One re-pointed since, or a file in its place, is drift
+that apply keeps, and shows as `apply --overwrite` removes it: the
+link's line, or the file's content. A link apply would leave in place
+under a symlinked directory is named on stderr with apply's reason
+instead. A live link, wherever apply re-points, replaces or removes it,
+shows as `<mox:redacted-line>`: mox keeps no outline of a link and cannot
+tell who made one, so its target may hold a secret no mask finds.
 A resolved secret is never printed. For a file it wrote a secret into,
 apply records the file's outline in its provenance: every line as written,
 except that a line holding a secret, or a value the run resolved written
@@ -927,7 +943,9 @@ pairing stops and the file is treated as one whose secret line is lost.
 Every value the current render of any managed file resolves (diff renders
 them all before it prints) is masked on both sides wherever it occurs, as it
 is written and in each form mox writes it in (JSON-escaped, TOML- and
-YAML-quoted, and each line of at least 8 bytes of a value of several lines;
+YAML-quoted, without the whitespace at its edges as a link target drops it
+when at least 8 bytes are left, and each line of at least 8 bytes of a
+value of several lines;
 a shorter line, as common as `{`, is masked only in its own file, by the
 outline). The composed side is masked at the secrets its own render placed.
 A live file mox last wrote with a resolved secret (its record was written
@@ -938,8 +956,8 @@ that `mox apply` records what diff needs, or, for a file with edits, `mox
 apply --overwrite <path>`, which writes it again and keeps the edits in a
 snapshot; see [snapshot / rollback](#snapshot--rollback) for what a snapshot
 of such a file keeps. A file whose source left the tree, which apply would
-remove, shows its live content on the removed side, and such a symlink the
-line `symlink -> <target>`, as does an unedited file of a generator that
+remove, shows its live content on the removed side (a symlink shows
+`<mox:redacted-line>`), as does an unedited file of a generator that
 left the tree; a file that does not parse in its format is an `ERROR` line
 on stderr, as apply reports it. Read-only: it takes no writer lock, only the
 readers lock. A difference is not an error, so a run that completes exits 0
@@ -953,7 +971,7 @@ schema, with or without a source. A file's own `ERROR` that does not come
 from an attributes file -- a head directive on an unstructured target or a
 symlink, one spelled with another file's comment marker, a mox directive in
 strict JSON, or a layer or output that does not parse -- is reported and the
-run still exits 0.
+run still exits 0, as is a live file diff cannot read (`read failed`).
 
 <!-- generated: flags diff -->
 | Flag | Description |
