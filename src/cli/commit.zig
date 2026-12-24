@@ -1488,7 +1488,6 @@ fn commitOpened(ctx: *app.Ctx, st: *State, sty: style.Style, dry_run: bool, yes:
             try ctx.err.print("mox commit: source tree not found at {s}\n", .{src_dir});
             return 1;
         },
-        error.OwnOnSymlink,
         error.OwnOnSeedOnce,
         error.OwnOnGenerator,
         error.OwnAndDisown,
@@ -4460,9 +4459,9 @@ fn buildCouplingGraph(arena: std.mem.Allocator, io: Io, tree: mox.source.tree.Ma
     return mox.coupling.index.build(arena, inputs.items);
 }
 
-/// Whether any provenance segment came from a structural merge (`.overlay`).
-/// This is the exact set that routes to manual today, and the set the
-/// key-path flow takes over.
+/// Whether any provenance segment is `.overlay`, which in a structured file
+/// marks a structural merge. This is the exact set that routes to manual
+/// today, and the set the key-path flow takes over.
 fn containsOverlayOrigin(segments: []const Segment) bool {
     for (segments) |s| {
         if (s.origin == .overlay) return true;

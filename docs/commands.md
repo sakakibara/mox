@@ -944,10 +944,10 @@ commit, doctor, edit, export, facts, mv, remove and status); rollback warns
 instead. A refusal exits 1: a path that is not managed, a head ownership
 declaration that does not parse, and an attributes entry that breaks the
 schema, with or without a source. A file's own `ERROR` that does not come
-from an attributes file -- a head directive on an unstructured target, one
-spelled with another file's comment marker, a mox directive in strict JSON,
-or a layer or output that does not parse -- is reported and the run still
-exits 0.
+from an attributes file -- a head directive on an unstructured target or a
+symlink, one spelled with another file's comment marker, a mox directive in
+strict JSON, or a layer or output that does not parse -- is reported and the
+run still exits 0.
 
 <!-- generated: flags diff -->
 | Flag | Description |

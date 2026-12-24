@@ -319,8 +319,9 @@ fn addRowExprIn(ax: *Axes, expr: *const dsl.ast.RowExpr, loop_vars: []const []co
     }
 }
 
-/// Scan one managed file's overlays, regions, and (if it has a base) directive
-/// axis expressions.
+/// Scan one managed file's overlays, regions, and directive axis
+/// expressions: its base's, or for a symlink every alternative's, each read
+/// as compose reads it.
 fn scanFile(ax: *Axes, arena: std.mem.Allocator, io: Io, file: source.tree.ManagedFile) !void {
     for (file.overlays) |ov| try addTuple(ax, ov.tuple, ov.exact_tuple);
     for (file.regions) |rg| {
@@ -334,6 +335,14 @@ fn scanFile(ax: *Axes, arena: std.mem.Allocator, io: Io, file: source.tree.Manag
             error.OutOfMemory => return error.OutOfMemory,
             else => {},
         }
+    }
+    if (file.is_symlink) {
+        for (try file.linkAlternatives(arena)) |alt| {
+            const raw = Io.Dir.cwd().readFileAlloc(io, alt.path, arena, .limited(max_bytes)) catch continue;
+            const marker = file.marker(raw) orelse continue;
+            try scanBody(ax, arena, raw, .{ .marker = marker, .in_for = false, .loop_vars = &.{}, .depth = 0 });
+        }
+        return;
     }
     if (file.has_base and file.source_base_abs.len > 0) {
         const raw = Io.Dir.cwd().readFileAlloc(io, file.source_base_abs, arena, .limited(max_bytes)) catch return;

@@ -374,7 +374,6 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
             try ctx.err.print("mox status: source tree not found at {s}\n", .{src_dir});
             return 1;
         },
-        error.OwnOnSymlink,
         error.OwnOnSeedOnce,
         error.OwnOnGenerator,
         error.OwnAndDisown,

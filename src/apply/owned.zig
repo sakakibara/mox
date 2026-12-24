@@ -329,7 +329,6 @@ pub fn unionPaths(
 pub fn ownDiagText(e: anyerror) []const u8 {
     return switch (e) {
         error.OwnOnUnstructuredTarget => "own requires a structured target (toml/json/yaml/ini/gitconfig)",
-        error.OwnOnSymlink => "own cannot combine with symlink",
         error.OwnOnSeedOnce => "own cannot combine with seed_once",
         error.OwnOnGenerator => "own cannot apply to a generator source",
         error.OwnAndDisown => "own and disown cannot combine in one head",

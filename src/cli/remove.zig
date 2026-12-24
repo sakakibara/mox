@@ -57,7 +57,6 @@ fn removeOpened(ctx: *app.Ctx, st: *mox.state.Draft, name: []const u8, purge: bo
             try ctx.err.print("mox remove: source tree not found at {s}\n", .{src_dir});
             return 1;
         },
-        error.OwnOnSymlink,
         error.OwnOnSeedOnce,
         error.OwnOnGenerator,
         error.OwnAndDisown,

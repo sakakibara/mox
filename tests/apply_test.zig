@@ -8506,6 +8506,410 @@ test "attributes: a symlink takes no directive key, whatever its key; its direct
     try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, try c.homePath("l.json"), .{ .follow_symlinks = false }));
 }
 
+/// Flag each of `keys` `symlink = true` in the fixture repo's attributes.
+fn putSymlinkAttrs(io: Io, a: std.mem.Allocator, tmp: *std.testing.TmpDir, keys: []const []const u8) !void {
+    var attrs: std.ArrayList(u8) = .empty;
+    for (keys) |k| try attrs.print(a, "[\"{s}\"]\nsymlink = true\n\n", .{k});
+    try put(io, tmp, "repo/.mox/attributes.toml", attrs.items);
+}
+
+/// The target of the link at `key` under `c`'s HOME, or null when no link
+/// sits there.
+fn linkAt(io: Io, a: std.mem.Allocator, c: Cli, key: []const u8) !?[]const u8 {
+    const path = try c.homePath(key);
+    if (!isSymlink(io, path)) return null;
+    return try linkTarget(io, a, path);
+}
+
+test "symlink: a binary-extension key's head when gates its link, as any key's does" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try putSymlinkAttrs(io, a, &tmp, &.{ "off.png", "on.png" });
+    try put(io, &tmp, "repo/src/off.png", "# mox: when os=linux\n/tmp/mox-off\n");
+    try put(io, &tmp, "repo/src/on.png", "# mox: when os=darwin\n/tmp/mox-on\n");
+    const c = try testutil.setup(a, io, &tmp, .{ .os = "darwin" });
+
+    const st = try c.run(&.{ "mox", "status" });
+    try std.testing.expect(lineHasBoth(st.out, "GATED", try tilde(a, "~/off.png")));
+    const r = try c.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    try std.testing.expect(std.mem.indexOf(u8, r.out, try tilde(a, "skipped ~/off.png (axis-gated off)")) != null);
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, try c.homePath("off.png"), .{ .follow_symlinks = false }));
+    try std.testing.expectEqualStrings("/tmp/mox-on", (try linkAt(io, a, c, "on.png")).?);
+}
+
+test "symlink: a capture in a binary-extension key's target expands" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try putSymlinkAttrs(io, a, &tmp, &.{"icon.png"});
+    try put(io, &tmp, "repo/src/icon.png", "<machine.home>/real-icon\n");
+    const c = try cliSetup(a, io, &tmp);
+
+    try std.testing.expectEqual(@as(u8, 0), (try c.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/real-icon", .{c.home}), (try linkAt(io, a, c, "icon.png")).?);
+}
+
+test "symlink: a shell-keyed target takes a capture as plain text, a space in HOME included" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try putSymlinkAttrs(io, a, &tmp, &.{ "run.sh", "x.fish", "x.ps1" });
+    for ([_][]const u8{ "run.sh", "x.fish", "x.ps1" }) |k| {
+        try put(io, &tmp, try std.fmt.allocPrint(a, "repo/src/{s}", .{k}), try std.fmt.allocPrint(a, "<machine.home>/bin/{s}\n", .{k}));
+    }
+    const plain = try cliSetup(a, io, &tmp);
+    const spaced = try std.fs.path.join(a, &.{ plain.root, "my home" });
+    try Io.Dir.cwd().createDirPath(io, spaced);
+    const c = try plain.otherHome(spaced);
+
+    const r = try c.run(&.{ "mox", "apply" });
+    if (r.rc != 0) {
+        std.debug.print("{s}\n{s}\n", .{ r.out, r.err });
+        return error.Refused;
+    }
+    for ([_][]const u8{ "run.sh", "x.fish", "x.ps1" }) |k| {
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/bin/{s}", .{ spaced, k }), (try linkAt(io, a, c, k)).?);
+    }
+}
+
+test "symlink: an axis overlay is an alternative link target, whatever the key" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const keys = [_][]const u8{ "mylink", "thing.xyz", "conf.toml", "x.json", "run.sh" };
+    const overlays = [_][]const u8{ "os=darwin", "os=darwin", "os=darwin.toml", "os=darwin.json", "os=darwin.sh" };
+    try putSymlinkAttrs(io, a, &tmp, &keys);
+    for (keys, overlays) |k, o| {
+        try put(io, &tmp, try std.fmt.allocPrint(a, "repo/src/{s}", .{k}), "/tmp/mox-base\n");
+        try put(io, &tmp, try std.fmt.allocPrint(a, "repo/src/{s}.d/{s}", .{ k, o }), try std.fmt.allocPrint(a, "/tmp/mox-darwin-{s}\n", .{k}));
+    }
+    const mac = try testutil.setup(a, io, &tmp, .{ .os = "darwin" });
+    const lin = try (try testutil.setup(a, io, &tmp, .{ .os = "linux" })).otherMachine("linux");
+
+    const r = try mac.run(&.{ "mox", "apply" });
+    if (r.rc != 0) {
+        std.debug.print("{s}\n{s}\n", .{ r.out, r.err });
+        return error.Refused;
+    }
+    try std.testing.expectEqual(@as(u8, 0), (try lin.run(&.{ "mox", "apply" })).rc);
+    for (keys) |k| {
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "/tmp/mox-darwin-{s}", .{k}), (try linkAt(io, a, mac, k)).?);
+        try std.testing.expectEqualStrings("/tmp/mox-base", (try linkAt(io, a, lin, k)).?);
+    }
+    try std.testing.expectEqual(@as(u8, 0), (try mac.run(&.{ "mox", "status" })).rc);
+}
+
+test "symlink: a binary-extension key with an overlay keeps linking the alternative it picks" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try putSymlinkAttrs(io, a, &tmp, &.{"icon.png"});
+    try put(io, &tmp, "repo/src/icon.png", "/tmp/mox-base\n");
+    try put(io, &tmp, "repo/src/icon.png.d/os=darwin.png", "/tmp/mox-darwin\n");
+    const mac = try testutil.setup(a, io, &tmp, .{ .os = "darwin" });
+    const lin = try (try testutil.setup(a, io, &tmp, .{ .os = "linux" })).otherMachine("linux");
+
+    try std.testing.expectEqual(@as(u8, 0), (try mac.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expectEqual(@as(u8, 0), (try lin.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expectEqualStrings("/tmp/mox-darwin", (try linkAt(io, a, mac, "icon.png")).?);
+    try std.testing.expectEqualStrings("/tmp/mox-base", (try linkAt(io, a, lin, "icon.png")).?);
+}
+
+test "symlink: an alternative whose own head when is false falls back to a less specific one" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try putSymlinkAttrs(io, a, &tmp, &.{ "icon.png", "mylink" });
+    for ([_][]const u8{ "icon.png", "mylink" }) |k| {
+        try put(io, &tmp, try std.fmt.allocPrint(a, "repo/src/{s}", .{k}), "/tmp/mox-base\n");
+        try put(io, &tmp, try std.fmt.allocPrint(a, "repo/src/{s}.d/os=darwin", .{k}), "/tmp/mox-darwin\n");
+        try put(io, &tmp, try std.fmt.allocPrint(a, "repo/src/{s}.d/os=darwin+arch=sparc", .{k}), "# mox: when arch=sparc\n/tmp/mox-never\n");
+        try put(io, &tmp, try std.fmt.allocPrint(a, "repo/src/{s}.d/os=darwin+profile=work", .{k}), "# mox: when profile=home\n/tmp/mox-gated\n");
+    }
+    const c = try testutil.setup(a, io, &tmp, .{ .os = "darwin" });
+    try std.testing.expectEqual(@as(u8, 0), (try c.run(&.{ "mox", "facts", "set", "profile", "work" })).rc);
+
+    const r = try c.run(&.{ "mox", "apply" });
+    if (r.rc != 0) {
+        std.debug.print("{s}\n{s}\n", .{ r.out, r.err });
+        return error.Refused;
+    }
+    // The most specific alternative here is the profile=work overlay, whose
+    // own head is false: the os=darwin overlay is next.
+    for ([_][]const u8{ "icon.png", "mylink" }) |k| {
+        try std.testing.expectEqualStrings("/tmp/mox-darwin", (try linkAt(io, a, c, k)).?);
+    }
+    try put(io, &tmp, "repo/src/icon.png.d/os=darwin", "# mox: when profile=home\n/tmp/mox-darwin\n");
+    try std.testing.expectEqual(@as(u8, 0), (try c.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expectEqualStrings("/tmp/mox-base", (try linkAt(io, a, c, "icon.png")).?);
+}
+
+test "symlink: a base's head when conditions the base alone, so an overlay links where it is off" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try putSymlinkAttrs(io, a, &tmp, &.{ "icon.png", "mylink" });
+    for ([_][]const u8{ "icon.png", "mylink" }) |k| {
+        try put(io, &tmp, try std.fmt.allocPrint(a, "repo/src/{s}", .{k}), "# mox: when os=linux\n/tmp/mox-linux\n");
+        try put(io, &tmp, try std.fmt.allocPrint(a, "repo/src/{s}.d/os=darwin.png", .{k}), "/tmp/mox-darwin\n");
+    }
+    const mac = try testutil.setup(a, io, &tmp, .{ .os = "darwin" });
+    const lin = try (try testutil.setup(a, io, &tmp, .{ .os = "linux" })).otherMachine("linux");
+    const win = try (try testutil.setup(a, io, &tmp, .{ .os = "windows" })).otherMachine("windows");
+
+    for ([_]Cli{ mac, lin, win }) |m| {
+        const r = try m.run(&.{ "mox", "apply" });
+        if (r.rc != 0) {
+            std.debug.print("{s}\n{s}\n", .{ r.out, r.err });
+            return error.Refused;
+        }
+    }
+    for ([_][]const u8{ "icon.png", "mylink" }) |k| {
+        try std.testing.expectEqualStrings("/tmp/mox-darwin", (try linkAt(io, a, mac, k)).?);
+        try std.testing.expectEqualStrings("/tmp/mox-linux", (try linkAt(io, a, lin, k)).?);
+        try std.testing.expect((try linkAt(io, a, win, k)) == null);
+    }
+}
+
+test "symlink: a source with only axis overlays is planted as a link" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try putSymlinkAttrs(io, a, &tmp, &.{ "icon.png", "mylink" });
+    try put(io, &tmp, "repo/src/icon.png.d/os=darwin.png", "/tmp/mox-darwin\n");
+    try put(io, &tmp, "repo/src/mylink.d/os=darwin", "<machine.home>/darwin\n");
+    const c = try testutil.setup(a, io, &tmp, .{ .os = "darwin" });
+
+    try std.testing.expectEqual(@as(u8, 0), (try c.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expectEqualStrings("/tmp/mox-darwin", (try linkAt(io, a, c, "icon.png")).?);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/darwin", .{c.home}), (try linkAt(io, a, c, "mylink")).?);
+    try std.testing.expectEqual(@as(u8, 0), (try c.run(&.{ "mox", "status" })).rc);
+}
+
+test "symlink: a structured key's head is read in the symlink's own marker" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try putSymlinkAttrs(io, a, &tmp, &.{ "a.jsonc", "b.jsonc", "c.cmd" });
+    try put(io, &tmp, "repo/src/a.jsonc", "# mox: when os=linux\n/tmp/mox-a\n");
+    try put(io, &tmp, "repo/src/b.jsonc", "# mox: when os=darwin\n/tmp/mox-b\n");
+    try put(io, &tmp, "repo/src/c.cmd", "rem mox: when os=linux\n/tmp/mox-c\n");
+    const c = try testutil.setup(a, io, &tmp, .{ .os = "darwin" });
+
+    const st = try c.run(&.{ "mox", "status" });
+    try std.testing.expect(std.mem.indexOf(u8, st.out, "ERROR") == null);
+    try std.testing.expect(lineHasBoth(st.out, "GATED", try tilde(a, "~/a.jsonc")));
+    try std.testing.expect(lineHasBoth(st.out, "GATED", try tilde(a, "~/c.cmd")));
+    try std.testing.expectEqual(@as(u8, 0), (try c.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expect((try linkAt(io, a, c, "a.jsonc")) == null);
+    try std.testing.expect((try linkAt(io, a, c, "c.cmd")) == null);
+    try std.testing.expectEqualStrings("/tmp/mox-b", (try linkAt(io, a, c, "b.jsonc")).?);
+}
+
+test "symlink: no alternative applying here names every bad value in the gates that closed" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try putSymlinkAttrs(io, a, &tmp, &.{"icon.png"});
+    try put(io, &tmp, "repo/src/icon.png", "# mox: when os=macos\n/tmp/mox-base\n");
+    try put(io, &tmp, "repo/src/icon.png.d/os=darwin.png", "# mox: when arch=x64 or os=macos\n/tmp/mox-darwin\n");
+    const c = try testutil.setup(a, io, &tmp, .{ .os = "darwin", .arch = "aarch64" });
+
+    const r = try c.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    try std.testing.expect(std.mem.indexOf(u8, r.out, try tilde(a, "skipped ~/icon.png (axis-gated off)")) != null);
+    // Each bad value once, though two gates name one of them.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, r.err, "bad-axis-value os=macos"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, r.err, "bad-axis-value arch=x64"));
+    try std.testing.expect((try linkAt(io, a, c, "icon.png")) == null);
+}
+
+test "symlink: own, disown or check in a symlink's head is that file's error, whatever its key, and the run goes on" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const heads = [_][]const u8{ "# mox: own foo\n", "# mox: disown foo\n", "# mox: check \"true\"\n", "# mox: check true\n" };
+    const keys = [_][]const u8{ "mylink", "icon.png", "x.json", "x.toml" };
+    var names: std.ArrayList([]const u8) = .empty;
+    for (heads, 0..) |head, i| for (keys) |k| {
+        const name = try std.fmt.allocPrint(a, "h{d}{s}", .{ i, k });
+        try names.append(a, name);
+        try put(io, &tmp, try std.fmt.allocPrint(a, "repo/src/{s}", .{name}), try std.fmt.allocPrint(a, "{s}/tmp/mox-x\n", .{head}));
+    };
+    try putSymlinkAttrs(io, a, &tmp, names.items);
+    try put(io, &tmp, "repo/src/.plain", "plain\n");
+    const c = try testutil.setup(a, io, &tmp, .{ .os = "darwin" });
+
+    const st = try c.run(&.{ "mox", "status" });
+    try std.testing.expectEqual(@as(u8, 1), st.rc);
+    for (names.items) |n| {
+        try std.testing.expect(lineHasBoth(st.out, try tilde(a, try std.fmt.allocPrint(a, "ERROR    ~/{s} ", .{n})), "own, disown and check do not apply to a symlink"));
+    }
+    const r = try c.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 2), r.rc);
+    try std.testing.expectEqualStrings("plain\n", try read(io, a, try c.homePath(".plain")));
+    for (names.items) |n| {
+        try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, try c.homePath(n), .{ .follow_symlinks = false }));
+    }
+    try std.testing.expectEqual(@as(u8, 0), (try c.run(&.{ "mox", "diff" })).rc);
+    try std.testing.expectEqual(@as(u8, 0), (try c.run(&.{ "mox", "commit", "--yes" })).rc);
+    try std.testing.expectEqual(@as(u8, 0), (try c.run(&.{ "mox", "facts" })).rc);
+    const dr = try c.run(&.{ "mox", "doctor" });
+    try std.testing.expect(std.mem.indexOf(u8, dr.out, "could not be read") == null);
+}
+
+test "symlink: an overlay's head is refused where its tuple matches, and nowhere else" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const repo_keys = [_][]const u8{ "a.png", "b.png", "c.png", "m.png", "x.lua", "bl.png", "p.png" };
+    try putSymlinkAttrs(io, a, &tmp, &repo_keys);
+    try put(io, &tmp, "repo/src/a.png", "/tmp/mox-a\n");
+    try put(io, &tmp, "repo/src/a.png.d/os=darwin.png", "# mox: own a\n/tmp/mox-d\n");
+    try put(io, &tmp, "repo/src/b.png", "/tmp/mox-b\n");
+    try put(io, &tmp, "repo/src/b.png.d/os=darwin.png", "# mox: check \"true\"\n/tmp/mox-d\n");
+    try put(io, &tmp, "repo/src/c.png", "/tmp/mox-c\n");
+    try put(io, &tmp, "repo/src/c.png.d/os=darwin.png", "# mox: disown a\n/tmp/mox-d\n");
+    // Matched but outranked by the more specific overlay: still read.
+    try put(io, &tmp, "repo/src/m.png", "/tmp/mox-m\n");
+    try put(io, &tmp, "repo/src/m.png.d/os=darwin.png", "# mox: own a\n/tmp/mox-d\n");
+    try put(io, &tmp, "repo/src/m.png.d/os=darwin+arch=aarch64.png", "/tmp/mox-d-arm\n");
+    // `--` is a `.lua` key's marker, so this gate would land in the target.
+    try put(io, &tmp, "repo/src/x.lua", "/tmp/mox-x\n");
+    try put(io, &tmp, "repo/src/x.lua.d/os=darwin", "# mox: when os=linux\n/tmp/mox-d\n");
+    try put(io, &tmp, "repo/src/bl.png.d/os=linux.png", "/tmp/mox-bl\n");
+    try put(io, &tmp, "repo/src/bl.png.d/os=darwin.png", "# mox: own a\n/tmp/mox-d\n");
+    try put(io, &tmp, "repo/src/p.png", "/tmp/mox-p\n");
+    try put(io, &tmp, "repo/src/.plain", "plain\n");
+    const private_files = [_][2][]const u8{
+        .{ "p.png.d/os=darwin.png", "# mox: own a\n/tmp/mox-pd\n" },
+        .{ "pl.png", "/tmp/mox-pl\n" },
+        .{ "pl.png.d/os=darwin.png", "# mox: own a\n/tmp/mox-pd\n" },
+        .{ ".mox/attributes.toml", "[\"pl.png\"]\nsymlink = true\n" },
+    };
+    const mac = try testutil.setup(a, io, &tmp, .{ .os = "darwin", .arch = "aarch64" });
+    const lin = try (try testutil.setup(a, io, &tmp, .{ .os = "linux", .arch = "aarch64" })).otherMachine("linux");
+    for ([_]Cli{ mac, lin }) |m| {
+        try testutil.markState(m);
+        for (private_files) |f| {
+            const path = try std.fs.path.join(a, &.{ m.state, "private", f[0] });
+            try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = f[1] });
+        }
+    }
+
+    // Where no overlay of theirs matches, each links its base as before.
+    const r = try lin.run(&.{ "mox", "apply" });
+    if (r.rc != 0) {
+        std.debug.print("{s}\n{s}\n", .{ r.out, r.err });
+        return error.Refused;
+    }
+    const want = [_][2][]const u8{
+        .{ "a.png", "/tmp/mox-a" }, .{ "b.png", "/tmp/mox-b" },   .{ "c.png", "/tmp/mox-c" },
+        .{ "m.png", "/tmp/mox-m" }, .{ "x.lua", "/tmp/mox-x" },   .{ "bl.png", "/tmp/mox-bl" },
+        .{ "p.png", "/tmp/mox-p" }, .{ "pl.png", "/tmp/mox-pl" },
+    };
+    for (want) |kv| try std.testing.expectEqualStrings(kv[1], (try linkAt(io, a, lin, kv[0])).?);
+    try std.testing.expectEqual(@as(u8, 0), (try lin.run(&.{ "mox", "status" })).rc);
+
+    // Where one matches, that file is refused, naming the overlay; the run
+    // goes on.
+    const st = try mac.run(&.{ "mox", "status" });
+    try std.testing.expectEqual(@as(u8, 1), st.rc);
+    const ra = try mac.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 2), ra.rc);
+    try std.testing.expectEqualStrings("plain\n", try read(io, a, try mac.homePath(".plain")));
+    const own = ": own, disown and check do not apply to a symlink";
+    const wrong = ": a head directive or whole-file gate is spelled with a comment marker other than this file's own";
+    const refused = [_][2][]const u8{
+        .{ "a.png", "/repo/src/a.png.d/os=darwin.png" ++ own },
+        .{ "b.png", "/repo/src/b.png.d/os=darwin.png" ++ own },
+        .{ "c.png", "/repo/src/c.png.d/os=darwin.png" ++ own },
+        .{ "m.png", "/repo/src/m.png.d/os=darwin.png" ++ own },
+        .{ "x.lua", "/repo/src/x.lua.d/os=darwin" ++ wrong },
+        .{ "bl.png", "/repo/src/bl.png.d/os=darwin.png" ++ own },
+        .{ "p.png", "/state/private/p.png.d/os=darwin.png" ++ own },
+        .{ "pl.png", "/state/private/pl.png.d/os=darwin.png" ++ own },
+    };
+    for (refused) |kv| {
+        try std.testing.expect(lineHasBoth(st.out, "ERROR", try tilde(a, try std.fmt.allocPrint(a, "~/{s}", .{kv[0]}))));
+        try std.testing.expect(lineHasBoth(ra.err, try tilde(a, try std.fmt.allocPrint(a, "~/{s}: compose failed: OverlayHeadRefused", .{kv[0]})), ""));
+        try std.testing.expect(std.mem.indexOf(u8, ra.err, kv[1]) != null);
+        try std.testing.expect((try linkAt(io, a, mac, kv[0])) == null);
+    }
+}
+
+test "facts: a symlink's gates are discovered in its own marker, in every alternative" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try putSymlinkAttrs(io, a, &tmp, &.{ "x.json", "y.png" });
+    try put(io, &tmp, "repo/src/x.json", "# mox: when zzbase=work\n/tmp/mox-x\n");
+    try put(io, &tmp, "repo/src/y.png.d/os=darwin.png", "# mox: when zzovl=yes\n<machine.zzcap>/y\n");
+    const c = try testutil.setup(a, io, &tmp, .{ .os = "darwin" });
+
+    const r = try c.run(&.{ "mox", "facts", "--report" });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    // The overlay is asked under both readings of its name, as compose
+    // matches it under either.
+    try std.testing.expect(std.mem.indexOf(u8, r.out, "zzbase: UNBOUND (1 source)\n" ++
+        "zzcap: UNBOUND (1 source) -- asked when os=darwin and zzovl=yes or os=darwin.png and zzovl=yes\n" ++
+        "zzovl: UNBOUND (1 source) -- asked when os=darwin or os=darwin.png\n") != null);
+}
+
 test "status and diff: a file a live generator no longer produces is shown as apply would remove it" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

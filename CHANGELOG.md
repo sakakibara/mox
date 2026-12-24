@@ -6,6 +6,20 @@ All notable changes to mox are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- A symlink source of any key takes axis overlays: its base and each
+  `<key>.d/<axis>=<value>` file are alternative link targets, and the
+  most specific one whose name matches the machine and whose own head
+  `when` holds is linked. A head `when` conditions only its own
+  alternative, so with the base gated off a matching overlay still
+  links, and an overlay gated off falls back to the next alternative.
+  On a machine an overlay's name matches, its head is checked as the
+  base's is: an `own`, `disown` or `check` line, or a head directive in
+  another marker, is that file's `ERROR` there. A key with no binary
+  extension (`mylink`, `conf.toml`, `x.json`) refused an overlay
+  (`OverlayOnTextFile`). A link whose target holds `mox:` directive text
+  or capture syntax now reads it as such.
+
 ### Fixed
 - `mox commit` no longer drops lines from a symlink's source when you
   keep a re-pointed link. A source holding more than its current target
@@ -36,6 +50,48 @@ All notable changes to mox are documented here. The format follows
   and offers only `mox apply --overwrite <path>` for it. It read
   `symlink target differs` and offered `mox commit <path>`, which keeps
   nothing there.
+- A symlink source keyed `.png`, `.jpg`, `.jpeg`, `.icns`, `.pem`,
+  `.crt`, `.key`, `.so`, `.dylib`, `.woff`, `.woff2` or `.ttf` is
+  composed as text, as any other key's is: its head `when` gates the
+  link and its captures expand. mox linked the whole source text, a
+  `when` line included, on every machine, and left a capture such as
+  `<machine.home>` or `<env.X>` in the target as written. A
+  `<secret:...>` in such a target, or in any symlink's overlay, now
+  resolves; as for any symlink, `mox apply` prints the resolved target
+  and mox state keeps it.
+- A symlink source keyed like a script (`.sh`, `.fish`, `.ps1`,
+  `.zshrc`, ...) writes a capture's value into its link target as it
+  is. mox encoded the value by the script's quoting rules: `mox apply`
+  refused one it could not encode where the capture stood, such as a
+  value holding a space outside quotes (`CaptureContextRefused`), and
+  added escapes to one inside quotes, so `/tmp/"<env.X>"` with `X` set
+  to `a$b` linked `/tmp/"a\$b"`. On upgrade such a link reads
+  `OUTDATED`, and the next `mox apply` re-points it.
+- A source of axis overlays alone, with no base, whose key is marked
+  `symlink = true` is planted as a symlink; mox wrote a regular file
+  holding the target.
+- A symlink source's directives are read in the comment marker its key's
+  extension names, or else the one its text shows, whatever the key's
+  format, by every command. A `.jsonc` symlink led by `# mox: when` was
+  an `ERROR` in every command and was never linked.
+- Fact discovery reads a `.json` symlink's `# mox: when`. With
+  `b.json` led by `# mox: when profile=work` and no other source naming
+  `profile`, `mox facts` now reports `missing facts: profile` and exits
+  1, and `mox status` and `mox apply` list `profile` as unbound; mox
+  never asked for it.
+- An `own`, `disown` or `check` line in a symlink's head is that file's
+  `ERROR`, whatever its key, and every other file is still written. On
+  a symlink keyed as TOML, YAML, INI, JSONC or gitconfig it stopped
+  every command but `mox rollback`, which warned (`ownership
+  declaration: <key>: own cannot combine with symlink; whole-file
+  restores proceed, partial targets cannot be re-patched`) and
+  restored.
+- `mox commit` reports a re-pointed link of a gated binary-extension key
+  as manual and leaves its source as it is; it wrote the bare new target
+  over the source, dropping the gate.
+- `mox apply` names a bad `os=` or `arch=` value once for a file it
+  kept off, however often that file's gates spell it; it named the
+  value at each spelling.
 
 ## [0.15.1] - 2026-12-20
 

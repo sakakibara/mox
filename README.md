@@ -120,7 +120,7 @@ A step-by-step walkthrough of each task is in [docs/usage.md](docs/usage.md).
 mox composes each managed file from a **base** file in `src/` plus
 **overlays** selected by *axes* -- the machine's own `os`, `arch`,
 `machine` and `hostname`, plus any fact your source compares by value
-(`profile`, say). How an overlay applies depends on the file's format:
+(`profile`, say). How an overlay applies depends on the kind of file:
 
 - **Structured files** (TOML, JSON, JSONC, YAML, INI, gitconfig): overlays
   are sibling files in a `<name>.d/` directory, named by the axis tuple they
@@ -140,6 +140,9 @@ mox composes each managed file from a **base** file in `src/` plus
   governs whether the file appears at all (strict JSON, which has no
   comments, takes it as a `when` attribute instead); a file with overlays
   and no base materializes only where an overlay matches.
+- **Symlinks**, whatever the key, are composed as text: the base and each
+  overlay are whole alternative link targets, and the most specific one
+  that matches and whose own leading `when` holds is linked.
 
 The rest of the model, briefly:
 
@@ -160,8 +163,7 @@ The rest of the model, briefly:
 - **Modes and symlinks** -- a file's target mode is its source's own
   permission bits; what git cannot carry (0600, symlink targets,
   seed-once intent) lives in `.mox/attributes.toml`, maintained by mox.
-  A symlink is a source whose content is the link target, composed by
-  axis like anything else.
+  A symlink is a source whose content is the link target.
 - **Partial ownership** -- for a file a program also writes, `mox: own
   <key-path>` head directives (or `mox: disown` for the complement; for
   strict JSON, `own`/`disown` attributes) scope mox to the declared

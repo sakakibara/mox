@@ -1046,7 +1046,9 @@ const Discoverer = struct {
     /// interpolator with an overlay's bytes in hand: Cat B never consults
     /// `file.overlays` at all, and Cat C copies the winning layer out
     /// verbatim, so a `<machine.NAME>` in either is text compose never
-    /// expands and must not become a fact the interview asks for.
+    /// expands and must not become a fact the interview asks for. A
+    /// symlink's overlays are its alternatives, scanned by
+    /// `scanLinkAlternatives` instead.
     ///
     /// Compose reads an overlay as flat text -- no head strip (`compose.catA.
     /// readBaseHead` returns an overlay seed verbatim) and no directive parse
@@ -1085,11 +1087,40 @@ const Discoverer = struct {
         return out;
     }
 
+    /// Scan each alternative of symlink `file` as the text compose reads it,
+    /// in the symlink's own marker: the base unconditioned, each overlay at
+    /// the condition its tuple imposes, under either reading of it as
+    /// `scanOverlayContent` scans one.
+    fn scanLinkAlternatives(self: *Discoverer, file: source.tree.ManagedFile, source_key: []const u8) !void {
+        const text = file.linkText();
+        for (try file.linkAlternatives(self.arena)) |alt| {
+            const content = Io.Dir.cwd().readFileAlloc(self.io, alt.path, self.arena, .limited(max_file_bytes)) catch continue;
+            const ov = alt.overlay orelse {
+                try self.scanLinkText(text, content, &.{}, source_key);
+                continue;
+            };
+            try self.scanLinkText(text, content, try self.tupleStack(ov.tuple), source_key);
+            if (ov.exact_tuple) |exact| try self.scanLinkText(text, content, try self.tupleStack(exact), source_key);
+        }
+    }
+
+    fn scanLinkText(self: *Discoverer, text: source.tree.ManagedFile, content: []const u8, stack: []const *const AxisExpr, source_key: []const u8) !void {
+        const marker = text.marker(content) orelse return self.scanFlatText(content, stack, source_key);
+        try self.scanBody(content, source_key, .{
+            .file = text,
+            .marker = marker,
+            .gate_stack = stack,
+            .loop_vars = &.{},
+            .in_for = false,
+            .depth = 0,
+        });
+    }
+
     fn scanManagedFile(self: *Discoverer, file: source.tree.ManagedFile) !void {
         const source_key = file.source_base_path;
 
         for (file.overlays) |ov| try self.recordTuple(ov.tuple, ov.exact_tuple, source_key);
-        try self.scanOverlayContent(file, source_key);
+        if (!file.is_symlink) try self.scanOverlayContent(file, source_key);
         for (file.regions) |rg| {
             // A Cat B region's mere existence means its name is compared
             // against whatever fragment stems it has, even should that ever
@@ -1127,6 +1158,7 @@ const Discoverer = struct {
             }
         }
 
+        if (file.is_symlink) return self.scanLinkAlternatives(file, source_key);
         if (!file.has_base or file.source_base_abs.len == 0) return;
 
         const raw = Io.Dir.cwd().readFileAlloc(self.io, file.source_base_abs, self.arena, .limited(max_file_bytes)) catch return;
