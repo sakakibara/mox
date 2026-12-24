@@ -124,6 +124,20 @@ pub fn plantedLink(arena: std.mem.Allocator, io: Io, st: *const state.Draft, hom
     return try judge(arena, io, .{ .home = home }, live_path, .{ .symlink = target });
 }
 
+/// The bytes of the whole file mox wrote at `live_path`, now that a symlink
+/// belongs there, when `judge` would remove it as it stands; null when no
+/// record names a whole file mox wrote, or the path holds anything else.
+pub fn writtenFile(arena: std.mem.Allocator, io: Io, st: *const state.Draft, home: []const u8, live_path: []const u8) !?[]const u8 {
+    const hash = st.read(live_path) orelse return null;
+    return switch (try judge(arena, io, .{ .home = home }, live_path, .{ .whole = hash })) {
+        .remove => |found| switch (found) {
+            .file => |bytes| bytes,
+            .link => null,
+        },
+        else => null,
+    };
+}
+
 test "judge: the checks run in one order, keep first and the records last" {
     const builtin = @import("builtin");
     if (builtin.os.tag == .windows) return error.SkipZigTest;

@@ -404,7 +404,9 @@ migration). Drifted files are left untouched, listed in a report on
 stdout, and the run exits 1. The report names each file, what changed,
 and the exact command to resolve it: `mox apply --overwrite <path>`
 takes the repo's version, `mox commit <path>` keeps the live edit by
-routing it back into its source. `--overwrite` with no
+routing it back into its source. A file, directory or special file where
+a symlink belongs (`not a symlink`) holds no link target to keep, so the
+report offers only the overwrite for it. `--overwrite` with no
 paths overwrites every drifted file; a path list scopes it. `mox status
 --drift` lists the full set at any time, and `--json`/`--porcelain` emit
 it for tooling. A genuine failure -- an unresolvable fact contract, an
@@ -1338,18 +1340,21 @@ rollback could not fill them from what the run leaves at the path, and with
 no line left out the last clause says which: `rollback fills them from the
 file it replaces`, `rollback cannot fill them, since the file left here does
 not hold the same secret lines`, `rollback cannot fill them, since no file
-is left here to fill them from`, `rollback cannot fill them, since mox keeps
-no outline of the file left here` (the first partial apply of a file mox
-managed whole), or, for what a rollback replaces, `rollback fills them only
-from a file mox last wrote that holds the same secret lines`. `apply
---dry-run` prints the same line, with `would not keep`, for a file apply
-overwrites; for a removal or a link replacement the line follows the run. A
-copy loses content only in a command that discards it on purpose: `apply
---overwrite`, `remove --purge`, rollback, and a removal or link replacement
-of a file mox wrote. A partially owned file's snapshot keeps the file with
-the values under its secret-bearing owned keys masked; while the path still
-holds a provenance from being managed whole with a secret, the snapshot is
-that whole file's masked copy instead.
+is left here to fill them from`, `rollback cannot fill them, since a
+symlink, not a file, is left here` (a file replaced by a symlink, by apply
+or by a rollback that puts a link back), `rollback cannot fill them, since
+mox keeps no outline of the file left here` (the first partial apply of a
+file mox managed whole), or, for a file a rollback replaces with a file,
+`rollback fills them only from a file mox last wrote that holds the same
+secret lines`. `apply --dry-run` prints the same line, with `would not
+keep`, for a file apply overwrites or replaces with a symlink; for a
+removal the line follows the run. A copy loses content only in a command
+that discards it on purpose: `apply --overwrite`, `remove --purge`,
+rollback, and a removal or link replacement of a file mox wrote. A
+partially owned file's snapshot keeps the file with the values under its
+secret-bearing owned keys masked; while the path still holds a provenance
+from being managed whole with a secret, the snapshot is that whole file's
+masked copy instead.
 
 `rollback [<id>]` restores live files from one, defaulting to the newest
 and announcing which it took. A partially owned file is never whole-file

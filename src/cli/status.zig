@@ -540,11 +540,14 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
             const target = std.mem.trim(u8, composed.?, " \t\r\n");
             const site = mox.apply.applied.inspectSymSite(ctx.io, ctx.alloc, file.live_path);
             const recorded_target = st.readSymlink(file.live_path);
-            const disp = mox.apply.drift.symlinkDisposition(site, recorded_target, target);
+            const written = try mox.apply.removable.writtenFile(ctx.alloc, ctx.io, st, context.paths.home, file.live_path);
+            const disp = mox.apply.drift.symlinkDisposition(site, recorded_target, target, written != null);
             const cell = cellFor(disp);
             tally.add(cell);
-            if (mox.apply.drift.symlink(file.live_path, site, recorded_target, target)) |u| try units.append(ctx.alloc, u);
-            try rows.print("  {s:<8} {s}\n", .{ cell.text(), shown });
+            if (mox.apply.drift.symlink(file.live_path, site, recorded_target, target, written != null)) |u| try units.append(ctx.alloc, u);
+            if (written != null) {
+                try rows.print("  {s:<8} {s} (replace the file mox wrote with a symlink)\n", .{ cell.text(), shown });
+            } else try rows.print("  {s:<8} {s}\n", .{ cell.text(), shown });
             continue;
         }
         // Partial files carry their ownership inventory on every line, so the

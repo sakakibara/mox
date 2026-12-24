@@ -54,7 +54,7 @@ pub fn render(arena: std.mem.Allocator, out: *std.Io.Writer, units: []Unit, opts
 
     var first_contact_count: usize = 0;
     for (units) |u| {
-        if (u.first_contact) first_contact_count += 1;
+        if (collapses(u)) first_contact_count += 1;
     }
     const collapse = first_contact_count > collapse_threshold;
 
@@ -64,7 +64,7 @@ pub fn render(arena: std.mem.Allocator, out: *std.Io.Writer, units: []Unit, opts
 
     var rows: std.ArrayList(Unit) = .empty;
     for (units) |u| {
-        if (collapse and u.first_contact) continue;
+        if (collapse and collapses(u)) continue;
         try rows.append(arena, u);
     }
     if (rows.items.len > 0) try renderRows(arena, out, rows.items, opts);
@@ -82,6 +82,22 @@ pub fn render(arena: std.mem.Allocator, out: *std.Io.Writer, units: []Unit, opts
     // since edited -- is not covered by that guidance and still needs its
     // own scoped pre-fill, collapsed or not.
     if (rows.items.len > 0) try renderGuidance(out, rows.items, opts.home);
+}
+
+/// Whether `mox commit` can keep the live side of `kind`: never what stands
+/// where a symlink belongs, which holds no link target to keep.
+fn keepable(kind: mox.apply.drift.Kind) bool {
+    return switch (kind) {
+        .symlink_target => |found| found == .link,
+        else => true,
+    };
+}
+
+/// Whether `u` folds into the migration block when there is one: that
+/// block offers `mox commit` for a local edit, so a unit commit cannot keep
+/// gets a row of its own.
+fn collapses(u: Unit) bool {
+    return u.first_contact and keepable(u.kind);
 }
 
 fn renderSuccessLine(out: *std.Io.Writer, opts: Options, total: usize) !void {
@@ -105,7 +121,7 @@ fn renderMigrationBlock(out: *std.Io.Writer, units: []const Unit, count: usize, 
 
     var shown: usize = 0;
     for (units) |u| {
-        if (!u.first_contact) continue;
+        if (!collapses(u)) continue;
         if (shown > 0) try out.writeAll(", ");
         try out.print("{f}", .{display.of(u.path, opts.home)});
         shown += 1;
@@ -133,8 +149,8 @@ const Row = struct { path: []const u8, what: []const u8, scope: []const u8, warn
 /// overruns the terminal is middle-truncated, and its whole spelling is still
 /// in the guidance below.
 ///
-/// A file's `keep:` action is the same six words on every row, so it lives in
-/// the guidance once rather than N times.
+/// A file's `keep:` action, where it has one, is the same six words on every
+/// row, so it lives in the guidance once rather than N times.
 fn renderRows(arena: std.mem.Allocator, out: *std.Io.Writer, units: []const Unit, opts: Options) !void {
     var rows: std.ArrayList(Row) = .empty;
     var path_w: usize = 0;
@@ -187,31 +203,38 @@ fn renderRows(arena: std.mem.Allocator, out: *std.Io.Writer, units: []const Unit
 
 /// Guidance for the non-collapsed case: exactly one drifted unit (the sole
 /// scopeable thing this run found, regardless of how much unrowed drift rides
-/// along with it) pre-fills its own path in BOTH resolutions -- always safe,
-/// since each command names that one path and nothing else. More than one
-/// never pre-fills an all-paths overwrite: copy-pasting it would clobber a
-/// file the reader meant to leave alone.
+/// along with it) pre-fills its own path in each resolution it has -- always
+/// safe, since each command names that one path and nothing else. More than
+/// one never pre-fills an all-paths overwrite: copy-pasting it would clobber
+/// a file the reader meant to leave alone.
 ///
-/// Both ways out are always named. Drift has exactly two resolutions, and a
-/// report that spells one of them and abbreviates the other reads as though
-/// overwriting were the expected answer.
+/// Both ways out are named wherever both exist. Drift has two resolutions,
+/// and a report that spells one of them and abbreviates the other reads as
+/// though overwriting were the expected answer. What stands where a symlink
+/// belongs has only the overwrite: commit is never offered for it, and when
+/// other rows can be kept the commit line says which cannot.
 ///
 /// A pre-filled path is contracted like every other one printed here: mox
 /// expands a leading `~` itself, so the line survives being pasted quoted,
 /// into a script, or into a shell that does not expand a tilde at all.
 fn renderGuidance(out: *std.Io.Writer, units: []const Unit, home: []const u8) !void {
+    var kept: usize = 0;
+    for (units) |u| {
+        if (keepable(u.kind)) kept += 1;
+    }
     try out.writeAll("\n");
     if (units.len == 1) {
         const p = display.of(units[0].path, home);
         try out.print("  take the repo's version:  mox apply --overwrite {f}\n", .{p});
-        try out.print("  keep your edit:           mox commit {f}\n", .{p});
+        if (kept == 1) try out.print("  keep your edit:           mox commit {f}\n", .{p});
     } else {
-        try out.writeAll(
-            \\  take the repo's version:  mox apply --overwrite <path>
-            \\  keep your edit:           mox commit <path>
-            \\  see the full list:        mox status
-            \\
-        );
+        try out.writeAll("  take the repo's version:  mox apply --overwrite <path>\n");
+        if (kept == units.len) {
+            try out.writeAll("  keep your edit:           mox commit <path>\n");
+        } else if (kept > 0) {
+            try out.writeAll("  keep your edit:           mox commit <path> (not for a \"not a symlink\" row)\n");
+        }
+        try out.writeAll("  see the full list:        mox status\n");
     }
 }
 
@@ -221,7 +244,10 @@ fn whatDrifted(arena: std.mem.Allocator, u: Unit) ![]const u8 {
     return switch (u.kind) {
         .whole_file => if (u.first_contact) "not written by mox" else "edited since mox wrote it",
         .owned_key => |k| if (k) |key| try std.fmt.allocPrint(arena, "owned key '{s}'", .{key}) else "owned content changed",
-        .symlink_target => "symlink target differs",
+        .symlink_target => |found| switch (found) {
+            .link => "symlink target differs",
+            .not_link => "not a symlink",
+        },
         .generated_set => "generated set drifted",
         .vanished => "no longer composed; edited",
     };
@@ -308,7 +334,7 @@ test "render: one row per kind, aligned columns, exact bytes" {
     var units = [_]Unit{
         .{ .path = "/home/u/.claude/settings.json", .kind = .{ .owned_key = "enabledPlugins" }, .first_contact = false },
         .{ .path = "/home/u/.claude/CLAUDE.md", .kind = .whole_file, .first_contact = false },
-        .{ .path = "/home/u/.claude/hooks", .kind = .symlink_target, .first_contact = false },
+        .{ .path = "/home/u/.claude/hooks", .kind = .{ .symlink_target = .link }, .first_contact = false },
         .{ .path = "/home/u/.config/gen.inc", .kind = .generated_set, .first_contact = false },
         .{ .path = "/home/u/.config/git/ids.inc", .kind = .vanished, .first_contact = false },
     };
@@ -481,6 +507,56 @@ test "render: a small first-contact set does not collapse, rows normally instead
     try testing.expect(std.mem.indexOf(u8, s, "first apply / migration") == null);
     try testing.expect(std.mem.indexOf(u8, s, "not written by mox") != null);
     try testing.expect(std.mem.indexOf(u8, s, "take the repo's version:  mox apply --overwrite ~/.zshrc") != null);
+}
+
+test "render: what stands where a symlink belongs is offered the overwrite, never commit" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var one = [_]Unit{
+        .{ .path = "/home/u/.config/f", .kind = .{ .symlink_target = .not_link }, .first_contact = false },
+    };
+    try testing.expectEqualStrings(
+        \\
+        \\  1 drifted, left untouched -- nothing was overwritten.
+        \\
+        \\    ~/.config/f  not a symlink  overwrite: replace with the link
+        \\
+        \\  take the repo's version:  mox apply --overwrite ~/.config/f
+        \\
+    , try renderToString(a, &one, .{ .home = test_home, .sty = off, .width = 80 }));
+
+    var two = [_]Unit{
+        .{ .path = "/home/u/a", .kind = .{ .symlink_target = .not_link }, .first_contact = true },
+        .{ .path = "/home/u/b", .kind = .{ .symlink_target = .not_link }, .first_contact = false },
+    };
+    const none = try renderToString(a, &two, .{ .home = test_home, .sty = off, .width = 80 });
+    try testing.expect(std.mem.indexOf(u8, none, "mox apply --overwrite <path>\n") != null);
+    try testing.expect(std.mem.indexOf(u8, none, "mox commit") == null);
+
+    var mixed = [_]Unit{
+        .{ .path = "/home/u/a", .kind = .{ .symlink_target = .not_link }, .first_contact = false },
+        .{ .path = "/home/u/b", .kind = .whole_file, .first_contact = false },
+    };
+    const some = try renderToString(a, &mixed, .{ .home = test_home, .sty = off, .width = 80 });
+    try testing.expect(std.mem.indexOf(u8, some, "  keep your edit:           mox commit <path> (not for a \"not a symlink\" row)\n") != null);
+}
+
+test "render: a first-contact unit commit cannot keep never folds into the migration block" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var units: [8]Unit = undefined;
+    const names = [_][]const u8{ ".zshrc", ".gitconfig", ".vimrc", ".bashrc", ".profile", ".tmux.conf", ".editorconfig" };
+    for (names, 0..) |n, i| {
+        units[i] = .{ .path = try std.fmt.allocPrint(a, "/home/u/{s}", .{n}), .kind = .whole_file, .first_contact = true };
+    }
+    units[7] = .{ .path = "/home/u/.npmrc", .kind = .{ .symlink_target = .not_link }, .first_contact = true };
+    const s = try renderToString(a, &units, .{ .home = test_home, .sty = off, .width = 80 });
+    try testing.expect(std.mem.indexOf(u8, s, "7 files exist that mox did not write") != null);
+    try testing.expect(std.mem.indexOf(u8, s, "    ~/.npmrc  not a symlink  overwrite: replace with the link\n") != null);
+    try testing.expect(std.mem.indexOf(u8, s, "take the repo's version:  mox apply --overwrite ~/.npmrc\n") != null);
+    try testing.expect(std.mem.indexOf(u8, s, "mox commit ~/.npmrc") == null);
 }
 
 test "render: color on, stripped, equals color off byte for byte" {

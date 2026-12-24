@@ -6916,6 +6916,87 @@ test "status, diff and apply --dry-run preview a planted link's replacement as t
     try std.testing.expect(std.mem.indexOf(u8, r.out, "1 written") != null);
 }
 
+/// A whole file mox wrote at ~/.config/f, whose source then became a symlink
+/// to a path outside the repo; `edit` changes the live file first.
+fn writtenThenLink(a: std.mem.Allocator, io: Io, tmp: *std.testing.TmpDir, edit: bool) !struct { h: Harness, live: []const u8, target: []const u8 } {
+    const h = try setup(a, io, tmp, null);
+    try writeRepo(io, tmp, "repo/src/.config/f", "written\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    const live = try h.liveOf(".config/f");
+    if (edit) try Io.Dir.cwd().writeFile(io, .{ .sub_path = live, .data = "edited\n" });
+    const target = try std.fs.path.join(a, &.{ h.root, "elsewhere" });
+    try writeRepo(io, tmp, "repo/src/.config/f", target);
+    try writeRepo(io, tmp, "repo/.mox/attributes.toml", "[\".config/f\"]\nsymlink = true\n");
+    return .{ .h = h, .live = live, .target = target };
+}
+
+test "apply: a file mox wrote whose source becomes a symlink is replaced by the link, and rollback restores the file" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try writtenThenLink(a, io, &tmp, false);
+    const h = s.h;
+
+    const st = try h.run(&.{ "mox", "status" });
+    try std.testing.expect(std.mem.indexOf(u8, st.out, try tilde(a, "OUTDATED ~/.config/f (replace the file mox wrote with a symlink)")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, st.out, "DRIFT") == null);
+    const dry = try h.run(&.{ "mox", "apply", "--dry-run" });
+    try std.testing.expectEqual(@as(u8, 0), dry.rc);
+    try std.testing.expect(std.mem.indexOf(u8, dry.out, try tilde(a, "would replace the file mox wrote at ~/.config/f with a symlink -> ")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, dry.out, "1 would be written") != null);
+    try std.testing.expectEqualStrings("written\n", try read(io, a, s.live));
+
+    const r = try h.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    try std.testing.expect(std.mem.indexOf(u8, r.out, try tilde(a, "replaced the file mox wrote at ~/.config/f with a symlink -> ")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.out, "1 written") != null);
+    try std.testing.expectEqualStrings(s.target, try linkTarget(io, a, s.live));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "status" })).rc);
+
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "rollback" })).rc);
+    const kind = (try Io.Dir.cwd().statFile(io, s.live, .{ .follow_symlinks = false })).kind;
+    try std.testing.expect(kind == .file);
+    try std.testing.expectEqualStrings("written\n", try read(io, a, s.live));
+}
+
+test "apply: an edited file mox wrote whose source becomes a symlink is drift, and --overwrite replaces it snapshot first" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try writtenThenLink(a, io, &tmp, true);
+    const h = s.h;
+
+    // Commit has no target to keep from a file, so the report offers only
+    // the overwrite.
+    const st = try h.run(&.{ "mox", "status" });
+    try std.testing.expectEqual(@as(u8, 1), st.rc);
+    try std.testing.expect(lineWith(st.out, "DRIFT", try tilde(a, "~/.config/f")));
+    try std.testing.expect(lineWith(st.out, "not a symlink", "overwrite: replace with the link"));
+    try std.testing.expect(std.mem.indexOf(u8, st.out, try tilde(a, "take the repo's version:  mox apply --overwrite ~/.config/f\n")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, st.out, "mox commit") == null);
+    const dry = try h.run(&.{ "mox", "apply", "--dry-run" });
+    try std.testing.expectEqual(@as(u8, 1), dry.rc);
+    try std.testing.expect(std.mem.indexOf(u8, dry.out, "would replace") == null);
+    const plain = try h.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 1), plain.rc);
+    try std.testing.expect(std.mem.indexOf(u8, plain.out, "mox commit") == null);
+    try std.testing.expectEqualStrings("edited\n", try read(io, a, s.live));
+
+    const r = try h.run(&.{ "mox", "apply", "--overwrite", s.live });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    try std.testing.expectEqualStrings(s.target, try linkTarget(io, a, s.live));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "rollback" })).rc);
+    try std.testing.expectEqualStrings("edited\n", try read(io, a, s.live));
+}
+
 test "apply: a link that cannot be removed fails that one file and the run goes on" {
     if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
     const io = std.testing.io;

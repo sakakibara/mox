@@ -690,6 +690,7 @@ pub const Draft = struct {
     fn fillOf(d: *Draft, live: []const u8, m: prov_shapes.Masked, next: Next) !Dropped.Fill {
         return switch (next) {
             .gone => .gone,
+            .link => .link,
             .unrecorded => .unrecorded,
             .unknown => .unknown,
             .file => |f| blk: {
@@ -932,6 +933,8 @@ pub const Dropped = struct {
         no,
         /// No file is left there.
         gone,
+        /// A symlink is left there.
+        link,
         /// mox keeps no outline of what is left there.
         unrecorded,
         /// Only from a file that holds the same secret lines.
@@ -940,10 +943,11 @@ pub const Dropped = struct {
 };
 
 /// What a run leaves at a path whose prior content it keeps: nothing, a
-/// file it writes, one it keeps no outline of, or content it does not know
-/// the secrets of.
+/// symlink, a file it writes, one it keeps no outline of, or content it does
+/// not know the secrets of.
 pub const Next = union(enum) {
     gone,
+    link,
     file: struct { bytes: []const u8, segments: []const prov_map.Segment },
     unrecorded,
     unknown,

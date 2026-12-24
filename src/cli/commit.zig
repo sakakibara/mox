@@ -5285,8 +5285,9 @@ fn processSymlinkFile(
     const recorded_target = st.readSymlink(file.live_path);
     // A directory, a plain file, or an absent path where a symlink belongs is
     // not something `keep` can route (no target string to compare against) --
-    // `mox apply --overwrite` is the resolution for those, not commit. Where
-    // mox recorded a link, the replacement is drift left undone.
+    // `mox apply` is the resolution for those (`--overwrite` where they
+    // drifted), not commit. Where mox recorded a link, the replacement is
+    // drift left undone.
     if (site != .symlink) {
         if (recorded_target == null or site == .absent) return .cont;
         if (mox.apply.write.guardLiveRead(cc.io, file.live_path) == .special) {
@@ -5319,7 +5320,7 @@ fn processSymlinkFile(
     // drift covers both an already-matching link and a "safe reassert" (the
     // live link is exactly what mox last wrote, and only a binding changed
     // since) -- neither needs `keep`.
-    if (mox.apply.drift.symlinkDisposition(site, recorded_target, composed_target) != .drift) return .cont;
+    if (mox.apply.drift.symlinkDisposition(site, recorded_target, composed_target, false) != .drift) return .cont;
 
     const has_secret = mox.provenance.map.hasSecret(prov.items);
     const has_capture = has_secret or hasInterpolated(prov.items);

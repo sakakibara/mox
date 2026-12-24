@@ -150,10 +150,12 @@ Packages: 1 installed, 0 failed
   keep your edit:           mox commit ~/.config/nvim/pack-lock.json
 ```
 
-Both resolutions are always spelled out, and with exactly one drifted file
-each names it directly. With more than one they take a `<path>` instead: a
+Both resolutions are spelled out, and with exactly one drifted file each
+names it directly. With more than one they take a `<path>` instead: a
 pre-filled command that names the wrong file is worse than one you complete
-yourself.
+yourself. A row `not a symlink` -- a file, directory or special file where
+a symlink belongs -- has only the first: it holds no link target for `mox
+commit` to keep.
 
 Every path in the drift report is shown against `~`, including in those
 commands -- mox expands the tilde itself, so they survive being pasted

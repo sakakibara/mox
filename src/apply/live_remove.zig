@@ -26,6 +26,9 @@ pub const Ctx = struct {
     /// The bytes the caller read and judged: once the snapshot is taken the
     /// file must still hold exactly these, or it is left as `changed`.
     expect: ?[]const u8 = null,
+    /// What the run puts at the path once it is removed, which says whether
+    /// rollback can fill a masked copy's secret slots from it.
+    next: state.Next = .gone,
 };
 
 /// What is at the live path and how it is kept for rollback.
@@ -64,8 +67,8 @@ pub fn remove(arena: std.mem.Allocator, io: Io, c: Ctx, live_path: []const u8, s
     if (parent_link.through(io, c.home, live_path, c.links)) return .{ .left = parent_link.reason };
     if (c.dry_run) return .removed;
     const saved: anyerror!void = switch (snap) {
-        .file => |bytes| c.st.keepPrior(c.home, live_path, bytes, .gone),
-        .copy => |cp| c.st.keepCopy(c.home, live_path, cp, .gone),
+        .file => |bytes| c.st.keepPrior(c.home, live_path, bytes, c.next),
+        .copy => |cp| c.st.keepCopy(c.home, live_path, cp, c.next),
         .link => |target| c.st.saveSymlink(c.home, live_path, target),
         .tree => snapshot.saveTree(arena, io, c.st, c.home, live_path),
         .taken_tree, .taken_file, .special => {},
