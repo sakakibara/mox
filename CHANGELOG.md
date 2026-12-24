@@ -4,6 +4,15 @@ All notable changes to mox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- `mox commit` no longer drops lines from a symlink's source when you
+  keep a re-pointed link. A source holding more than its current target
+  line -- a `default` line, or a region that is false on this machine --
+  is reported `manual` and left unchanged; it was rewritten to the bare
+  new target, losing those lines, another machine's target among them.
+
 ## [0.15.1] - 2026-12-20
 
 ### Changed

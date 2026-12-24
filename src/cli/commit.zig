@@ -5338,17 +5338,23 @@ fn processSymlinkFile(
         return .cont;
     }
 
-    // A literal write is safe only when the composed target came from a
-    // plain, directiveless base passthrough -- one segment, `.base` origin.
-    // Any other shape (a region gate, an included fragment, a loop row) means
-    // the target varies by configuration; baking today's live target into the
-    // source would collapse every other configuration's target into this
-    // one, permanently. That structural loss carries no capture and no
-    // secret, so `has_capture` above never sees it -- this check does.
-    if (!isPlainLiteralTarget(prov.items)) {
+    // A literal write is safe only when the source is nothing but its one
+    // target line. Any other shape (a region gate, an included fragment, a
+    // loop row, a directive that composes to nothing here) means the source
+    // holds structure the target does not show; baking today's live target
+    // into the source would replace it, permanently. That structural loss
+    // carries no capture and no secret, so `has_capture` above never sees it
+    // -- this check does.
+    const unplain: ?[]const u8 = if (!isPlainLiteralTarget(prov.items))
+        "its source varies by configuration; keeping would collapse that structure to one literal target"
+    else if (!try sourceIsTarget(cc.io, cc.arena, file.source_base_abs, composed_target))
+        "its source holds more than its target line; keeping would replace those lines with the new target"
+    else
+        null;
+    if (unplain) |why| {
         try cc.stdout.print(
-            "  manual: {f} (symlink target changed, but its source varies by configuration; keeping would collapse that structure to one literal target -- edit the source directly)\n",
-            .{display.of(file.live_path, cc.m_state.home)},
+            "  manual: {f} (symlink target changed, but {s} -- edit the source directly)\n",
+            .{ display.of(file.live_path, cc.m_state.home), why },
         );
         ra.manual_count.* += 1;
         ra.manual_hunks[fidx] += 1;
@@ -5424,14 +5430,26 @@ fn hasInterpolated(segments: []const Segment) bool {
 }
 
 /// True when `segments` is exactly one segment whose origin is a plain
-/// base-file passthrough: the source is nothing but the target line, with no
-/// region, fragment, or loop structure that could compose a different target
-/// under a different configuration. Anything else -- a region gate and an
-/// included fragment both land as `.overlay`, a loop row as `.loop`, a
-/// private fragment as `.private` -- means literal-syncing would bake this
-/// machine's target over structure another configuration depends on.
+/// base-file passthrough, with no region, fragment, or loop structure that
+/// could compose a different target under a different configuration.
+/// Anything else -- a region gate and an included fragment both land as
+/// `.overlay`, a loop row as `.loop`, a private fragment as `.private` --
+/// means literal-syncing would bake this machine's target over structure
+/// another configuration depends on.
 fn isPlainLiteralTarget(segments: []const Segment) bool {
     return segments.len == 1 and segments[0].origin == .base;
+}
+
+/// True when the source at `source_abs`, trimmed, is exactly `target`. A
+/// directive that composes to nothing here (a `default` line, a region
+/// false on this machine) leaves one plain segment while the source holds
+/// more lines, which a literal write would drop.
+fn sourceIsTarget(io: Io, arena: std.mem.Allocator, source_abs: []const u8, target: []const u8) !bool {
+    const raw = Io.Dir.cwd().readFileAlloc(io, source_abs, arena, .limited(max_file_bytes)) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), target);
 }
 
 /// A generator (`for ... into`, or `completions`) has no single live path of
