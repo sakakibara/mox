@@ -6736,6 +6736,183 @@ test "rollback: a user's link it puts back reads as drift, never re-pointed or s
     try std.testing.expectEqualStrings("user data\n", try read(io, a, real));
 }
 
+/// Links `names`, each planted from a source naming one file, on a darwin
+/// machine and on a linux one sharing the repo; then every source gains a
+/// head `when os=linux`, so it composes to nothing on darwin alone.
+fn gatedOffLinks(a: std.mem.Allocator, io: Io, tmp: *std.testing.TmpDir, names: []const []const u8) !struct { h: Harness, linux: Harness, target: []const u8 } {
+    const h = try testutil.setup(a, io, tmp, .{ .create_repo_src = true, .os = "darwin" });
+    const linux = try (try testutil.setup(a, io, tmp, .{ .create_repo_src = true, .os = "linux" })).otherMachine("linux");
+    const target = try std.fs.path.join(a, &.{ h.root, "target" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = target, .data = "t\n" });
+    var attrs: std.ArrayList(u8) = .empty;
+    for (names) |n| {
+        try writeRepo(io, tmp, try std.fmt.allocPrint(a, "repo/src/{s}", .{n}), try std.fmt.allocPrint(a, "{s}\n", .{target}));
+        try attrs.print(a, "[\"{s}\"]\nsymlink = true\n\n", .{n});
+    }
+    try writeRepo(io, tmp, "repo/.mox/attributes.toml", attrs.items);
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expectEqual(@as(u8, 0), (try linux.run(&.{ "mox", "apply" })).rc);
+    for (names) |n| {
+        try writeRepo(io, tmp, try std.fmt.allocPrint(a, "repo/src/{s}", .{n}), try std.fmt.allocPrint(a, "# mox: when os=linux\n{s}\n", .{target}));
+    }
+    return .{ .h = h, .linux = linux, .target = target };
+}
+
+test "apply: a link mox planted is removed once its source composes to nothing, as status and the dry run say, and rollback puts it back" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try gatedOffLinks(a, io, &tmp, &.{"mylink"});
+    const h = s.h;
+    const live = try h.liveOf("mylink");
+
+    const st = try h.run(&.{ "mox", "status" });
+    try std.testing.expectEqual(@as(u8, 1), st.rc);
+    try std.testing.expect(lineWith(st.out, "STALE", try tilde(a, "~/mylink")));
+    const dry = try h.run(&.{ "mox", "apply", "--dry-run" });
+    try std.testing.expectEqual(@as(u8, 0), dry.rc);
+    try std.testing.expect(std.mem.indexOf(u8, dry.out, try tilde(a, "would remove ~/mylink (composes to nothing)")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, dry.out, "1 would be removed") != null);
+    try std.testing.expectEqualStrings(s.target, try linkTarget(io, a, live));
+
+    const r = try h.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    try std.testing.expect(std.mem.indexOf(u8, r.out, try tilde(a, "removed ~/mylink (composes to nothing)")) != null);
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, live, .{ .follow_symlinks = false }));
+    try std.testing.expect(!try testutil.hasRecord(h, live, .link));
+    try std.testing.expectEqualStrings("t\n", try read(io, a, s.target));
+    const gone = try h.run(&.{ "mox", "status" });
+    try std.testing.expectEqual(@as(u8, 0), gone.rc);
+    try std.testing.expect(lineWith(gone.out, "GATED", try tilde(a, "~/mylink")));
+
+    // Where the gate holds, the link stays as it was.
+    const lin = try s.linux.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 0), lin.rc);
+    try std.testing.expect(std.mem.indexOf(u8, lin.out, try tilde(a, "unchanged ~/mylink -> ")) != null);
+    try std.testing.expectEqualStrings(s.target, try linkTarget(io, a, try s.linux.liveOf("mylink")));
+
+    // rollback puts the link back, and apply leaves it there, as it leaves a
+    // restored file whose source composes to nothing.
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "rollback" })).rc);
+    try std.testing.expectEqualStrings(s.target, try linkTarget(io, a, live));
+    const back = try h.run(&.{ "mox", "status" });
+    try std.testing.expectEqual(@as(u8, 0), back.rc);
+    try std.testing.expect(lineWith(back.out, "GATED", try tilde(a, "~/mylink")));
+    const again = try h.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 0), again.rc);
+    try std.testing.expect(std.mem.indexOf(u8, again.out, try tilde(a, "skipped ~/mylink (axis-gated off)")) != null);
+    try std.testing.expectEqualStrings(s.target, try linkTarget(io, a, live));
+}
+
+test "apply: what stands where a link mox planted was is kept when its source composes to nothing, and only an edit is drift" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try gatedOffLinks(a, io, &tmp, &.{ "repointed", "file", "dir" });
+    const h = s.h;
+    const mine = try std.fs.path.join(a, &.{ h.root, "mine" });
+    try Io.Dir.cwd().deleteFile(io, try h.liveOf("repointed"));
+    try Io.Dir.cwd().symLink(io, mine, try h.liveOf("repointed"), .{});
+    try Io.Dir.cwd().deleteFile(io, try h.liveOf("file"));
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try h.liveOf("file"), .data = "my own\n" });
+    try Io.Dir.cwd().deleteFile(io, try h.liveOf("dir"));
+    try Io.Dir.cwd().createDirPath(io, try h.liveOf("dir"));
+    // A link mox never planted, where a source that never composed here points.
+    try writeRepo(io, &tmp, "repo/src/never", try std.fmt.allocPrint(a, "# mox: when os=linux\n{s}\n", .{s.target}));
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"repointed\"]\nsymlink = true\n\n[\"file\"]\nsymlink = true\n\n[\"dir\"]\nsymlink = true\n\n[\"never\"]\nsymlink = true\n");
+    try Io.Dir.cwd().symLink(io, mine, try h.liveOf("never"), .{});
+
+    const st = try h.run(&.{ "mox", "status" });
+    try std.testing.expectEqual(@as(u8, 1), st.rc);
+    try std.testing.expect(lineWith(st.out, "DRIFT", try tilde(a, "~/repointed")));
+    try std.testing.expect(lineWith(st.out, "DRIFT", try tilde(a, "~/file")));
+    try std.testing.expect(lineWith(st.out, "GATED", try tilde(a, "~/dir")));
+    try std.testing.expect(lineWith(st.out, "GATED", try tilde(a, "~/never")));
+    const dry = try h.run(&.{ "mox", "apply", "--dry-run" });
+    try std.testing.expectEqual(@as(u8, 1), dry.rc);
+    try std.testing.expect(std.mem.indexOf(u8, dry.out, "would remove") == null);
+    const r = try h.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 1), r.rc);
+    // Each row says what stands there, on one line at the default width.
+    try std.testing.expect(lineWith(r.out, try tilde(a, "~/repointed  no longer composed; re-pointed"), "overwrite: remove the link"));
+    try std.testing.expect(lineWith(r.out, try tilde(a, "~/file       no longer composed; now a file"), "overwrite: remove the file"));
+    try std.testing.expect(std.mem.indexOf(u8, r.out, "0 removed") != null);
+    try std.testing.expectEqualStrings(mine, try linkTarget(io, a, try h.liveOf("repointed")));
+    try std.testing.expectEqualStrings("my own\n", try read(io, a, try h.liveOf("file")));
+    try std.testing.expect((try Io.Dir.cwd().statFile(io, try h.liveOf("dir"), .{ .follow_symlinks = false })).kind == .directory);
+    try std.testing.expectEqualStrings(mine, try linkTarget(io, a, try h.liveOf("never")));
+
+    // The drift report's own resolution removes the re-pointed link, snapshot
+    // first, and touches nothing else.
+    const ow = try h.run(&.{ "mox", "apply", "--overwrite", try h.liveOf("repointed") });
+    try std.testing.expectEqual(@as(u8, 0), ow.rc);
+    try std.testing.expect(std.mem.indexOf(u8, ow.out, try tilde(a, "removed ~/repointed (composes to nothing)")) != null);
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, try h.liveOf("repointed"), .{ .follow_symlinks = false }));
+    try std.testing.expectEqualStrings("my own\n", try read(io, a, try h.liveOf("file")));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "rollback" })).rc);
+    try std.testing.expectEqualStrings(mine, try linkTarget(io, a, try h.liveOf("repointed")));
+}
+
+test "stale: a link whose source left the tree, and a report beside a gated link's row, read as they did" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try testutil.setup(a, io, &tmp, .{ .create_repo_src = true, .os = "darwin" });
+    const target = try std.fs.path.join(a, &.{ h.root, "target" });
+    try writeRepo(io, &tmp, "repo/src/.keep", "k\n");
+    try writeRepo(io, &tmp, "repo/src/.lnk", target);
+    try writeRepo(io, &tmp, "repo/src/gl", target);
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\".lnk\"]\nsymlink = true\n\n[\"gl\"]\nsymlink = true\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try Io.Dir.cwd().deleteFile(io, try h.liveOf(".lnk"));
+    try Io.Dir.cwd().symLink(io, try std.fs.path.join(a, &.{ h.root, "mine" }), try h.liveOf(".lnk"), .{});
+    try Io.Dir.cwd().deleteFile(io, try h.srcOf(".lnk"));
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"gl\"]\nsymlink = true\n");
+
+    // The stale sweep's row and guidance, byte for byte.
+    const alone = try h.run(&.{ "mox", "status" });
+    try std.testing.expectEqual(@as(u8, 1), alone.rc);
+    try std.testing.expect(std.mem.indexOf(u8, alone.out, try tilde(a,
+        \\
+        \\  1 drifted, left untouched -- nothing was overwritten.
+        \\
+        \\    ~/.lnk  no longer composed; edited  overwrite: remove the file
+        \\
+        \\  take the repo's version:  mox apply --overwrite ~/.lnk
+        \\  keep your edit:           mox commit ~/.lnk
+        \\
+    )) != null);
+
+    // Beside a gated link's new row, the stale row keeps its text and scope
+    // and the guidance is the report's usual one.
+    try writeRepo(io, &tmp, "repo/src/gl", try std.fmt.allocPrint(a, "# mox: when os=linux\n{s}\n", .{target}));
+    try Io.Dir.cwd().deleteFile(io, try h.liveOf("gl"));
+    try Io.Dir.cwd().symLink(io, try std.fs.path.join(a, &.{ h.root, "mine2" }), try h.liveOf("gl"), .{});
+    const mixed = try h.run(&.{ "mox", "status" });
+    try std.testing.expectEqual(@as(u8, 1), mixed.rc);
+    try std.testing.expect(lineWith(mixed.out, try tilde(a, "~/.lnk  no longer composed; edited "), " overwrite: remove the file"));
+    try std.testing.expect(lineWith(mixed.out, try tilde(a, "~/gl    no longer composed; re-pointed  "), "overwrite: remove the link"));
+    try std.testing.expect(std.mem.endsWith(u8, mixed.out,
+        \\
+        \\  take the repo's version:  mox apply --overwrite <path>
+        \\  keep your edit:           mox commit <path>
+        \\  see the full list:        mox status
+        \\
+    ));
+}
+
 test "stale: a record whose path is now a directory mox never wrote is forgotten once, never refused" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

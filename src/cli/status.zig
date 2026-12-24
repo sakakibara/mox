@@ -275,6 +275,55 @@ fn plantedRow(ctx: *app.Ctx, st: *const State, rows: *std.Io.Writer, tally: *Tal
     return false;
 }
 
+/// The row of a file whose source composes to nothing here. A link mox
+/// applied there is judged by `removable.appliedLink`, the call apply's
+/// `omitFile` makes: unchanged, it is pending removal (`STALE`); re-pointed
+/// or replaced by a file, it is drift that apply keeps and reports. Failing
+/// that, a whole file mox wrote is compared with its record as `omitFile`
+/// compares it: `STALE` while it hashes as recorded, drift once edited.
+/// Anything else (an owned file, a path mox never wrote, a link rollback put
+/// back, nothing or a directory there) is simply not here -- `GATED`.
+fn omittedRow(ctx: *app.Ctx, st: *const State, rows: *std.Io.Writer, tally: *Tally, units: *std.ArrayList(mox.apply.drift.Unit), live_path: []const u8, shown: []const u8, annot: []const u8) !void {
+    if (try mox.apply.removable.appliedLink(ctx.alloc, ctx.io, st, ctx.context.?.paths.home, live_path)) |verdict| switch (verdict) {
+        .remove => {
+            tally.add(.stale);
+            try rows.print("  {s:<8} {s}{s}\n", .{ Label.stale.text(), shown, annot });
+            return;
+        },
+        .linked_parent => {
+            tally.add(.stale);
+            try rows.print("  {s:<8} {s}{s} ({s})\n", .{ Label.stale.text(), shown, annot, mox.apply.parent_link.reason });
+            return;
+        },
+        .drift => |d| {
+            tally.add(.drift);
+            try units.append(ctx.alloc, mox.apply.drift.vanishedLink(live_path, if (d.found == .link) .repointed else .now_file));
+            try rows.print("  {s:<8} {s}{s}\n", .{ Label.drift.text(), shown, annot });
+            return;
+        },
+        .gone, .now_dir, .refused, .kept, .same_file, .ignored, .leave => {},
+    };
+    const recorded = st.read(live_path);
+    const live: ?[]const u8 = if (recorded == null or mox.apply.write.guardLiveRead(ctx.io, live_path) == .special)
+        null
+    else
+        std.Io.Dir.cwd().readFileAlloc(ctx.io, live_path, ctx.alloc, .limited(64 * 1024 * 1024)) catch null;
+    if (recorded != null and live != null) {
+        const live_hash = mox.apply.applied.contentHashHex(live.?);
+        if (std.mem.eql(u8, &recorded.?, &live_hash)) {
+            tally.add(.stale);
+            try rows.print("  {s:<8} {s}{s}\n", .{ Label.stale.text(), shown, annot });
+        } else {
+            tally.add(.drift);
+            try units.append(ctx.alloc, mox.apply.drift.vanished(live_path));
+            try rows.print("  {s:<8} {s}{s}\n", .{ Label.drift.text(), shown, annot });
+        }
+        return;
+    }
+    tally.add(.gated);
+    try rows.print("  {s:<8} {s}{s}\n", .{ Label.gated.text(), shown, annot });
+}
+
 fn staleRows(
     ctx: *app.Ctx,
     st: *const State,
@@ -532,8 +581,7 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
                 continue;
             };
             if (composed == null) {
-                tally.add(.gated);
-                try rows.print("  {s:<8} {s}\n", .{ Label.gated.text(), shown });
+                try omittedRow(ctx, st, rows, &tally, &units, file.live_path, shown, "");
                 continue;
             }
             const target = std.mem.trim(u8, composed.?, " \t\r\n");
@@ -559,32 +607,7 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
             continue;
         };
         if (composed == null) {
-            // Mirror apply's omit handling so status and apply never disagree
-            // on an emptied file. A whole file mox wrote whose source now
-            // composes to nothing is pending removal (live still matches the
-            // record: apply will remove it) or drift (edited since mox wrote
-            // it: apply keeps it and reports). A path with no whole-file record
-            // (a symlink, an owned file, or one mox never wrote) or an absent
-            // live file is simply not here -- GATED, no problem.
-            const recorded = st.read(file.live_path);
-            const live_omit: ?[]const u8 = if (recorded == null or mox.apply.write.guardLiveRead(ctx.io, file.live_path) == .special)
-                null
-            else
-                std.Io.Dir.cwd().readFileAlloc(ctx.io, file.live_path, ctx.alloc, .limited(64 * 1024 * 1024)) catch null;
-            if (recorded != null and live_omit != null) {
-                const live_hash = mox.apply.applied.contentHashHex(live_omit.?);
-                if (std.mem.eql(u8, &recorded.?, &live_hash)) {
-                    tally.add(.stale);
-                    try rows.print("  {s:<8} {s}{s}\n", .{ Label.stale.text(), shown, annot });
-                } else {
-                    tally.add(.drift);
-                    try units.append(ctx.alloc, mox.apply.drift.vanished(file.live_path));
-                    try rows.print("  {s:<8} {s}{s}\n", .{ Label.drift.text(), shown, annot });
-                }
-                continue;
-            }
-            tally.add(.gated);
-            try rows.print("  {s:<8} {s}{s}\n", .{ Label.gated.text(), shown, annot });
+            try omittedRow(ctx, st, rows, &tally, &units, file.live_path, shown, annot);
             continue;
         }
 

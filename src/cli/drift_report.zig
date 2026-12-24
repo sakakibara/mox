@@ -249,7 +249,11 @@ fn whatDrifted(arena: std.mem.Allocator, u: Unit) ![]const u8 {
             .not_link => "not a symlink",
         },
         .generated_set => "generated set drifted",
-        .vanished => "no longer composed; edited",
+        .vanished => |v| switch (v) {
+            .edited => "no longer composed; edited",
+            .repointed => "no longer composed; re-pointed",
+            .now_file => "no longer composed; now a file",
+        },
     };
 }
 
@@ -336,7 +340,7 @@ test "render: one row per kind, aligned columns, exact bytes" {
         .{ .path = "/home/u/.claude/CLAUDE.md", .kind = .whole_file, .first_contact = false },
         .{ .path = "/home/u/.claude/hooks", .kind = .{ .symlink_target = .link }, .first_contact = false },
         .{ .path = "/home/u/.config/gen.inc", .kind = .generated_set, .first_contact = false },
-        .{ .path = "/home/u/.config/git/ids.inc", .kind = .vanished, .first_contact = false },
+        .{ .path = "/home/u/.config/git/ids.inc", .kind = .{ .vanished = .edited }, .first_contact = false },
     };
     const s = try renderToString(a, &units, .{ .written = 18, .home = test_home, .sty = off, .width = 200 });
     try testing.expectEqualStrings(
@@ -354,6 +358,28 @@ test "render: one row per kind, aligned columns, exact bytes" {
         \\  see the full list:        mox status
         \\
     , s);
+}
+
+test "render: a link mox planted whose source composes to nothing names what stands there, on one line at 80 columns" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var units = [_]Unit{
+        mox.apply.drift.vanishedLink("/home/u/.vimrc", .repointed),
+        mox.apply.drift.vanishedLink("/home/u/.zshrc", .now_file),
+    };
+    try testing.expectEqualStrings(
+        \\
+        \\  2 drifted, left untouched -- nothing was overwritten.
+        \\
+        \\    ~/.vimrc  no longer composed; re-pointed  overwrite: remove the link
+        \\    ~/.zshrc  no longer composed; now a file  overwrite: remove the file
+        \\
+        \\  take the repo's version:  mox apply --overwrite <path>
+        \\  keep your edit:           mox commit <path>
+        \\  see the full list:        mox status
+        \\
+    , try renderToString(a, &units, .{ .home = test_home, .sty = off, .width = 80 }));
 }
 
 test "render: a row too wide for the terminal stacks its details, never shortening the path" {
