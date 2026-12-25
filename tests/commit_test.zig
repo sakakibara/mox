@@ -5462,6 +5462,64 @@ test "commit: symlink-target keep refuses a region-gated source instead of colla
     try std.testing.expectEqual(@as(u8, 1), (try h.run(&.{ "mox", "status" })).rc);
 }
 
+test "commit: symlink-target keep refuses a source whose other lines compose to nothing, leaving it byte-identical" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    const sources = [_][]const u8{
+        "# mox: default profile=\"work\"\n/tmp/mox-old-target\n",
+        "# mox: when os=linux\n/tmp/linux-target\n# mox: end\n/tmp/mox-old-target\n",
+    };
+    for (sources) |source| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        try writeSymlinkFixture(io, &tmp, source);
+        const h = try setup(a, io, &tmp, .{});
+        try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+        const live = try h.liveOf("mylink");
+        try std.testing.expectEqualStrings("/tmp/mox-old-target", try linkTarget(io, a, live));
+        try Io.Dir.cwd().deleteFile(io, live);
+        try Io.Dir.cwd().symLink(io, "/tmp/mox-new-target", live, .{});
+
+        const why = "its source holds more than its target line";
+        const dry = try h.run(&.{ "mox", "commit", "--dry-run" });
+        try std.testing.expectEqual(@as(u8, 1), dry.rc);
+        try std.testing.expect(std.mem.indexOf(u8, dry.out, why) != null);
+        try std.testing.expect(std.mem.indexOf(u8, dry.out, "would keep") == null);
+
+        const res = try h.run(&.{ "mox", "commit", "--yes" });
+        try std.testing.expectEqualStrings(source, try read(io, a, try h.srcOf("mylink")));
+        try std.testing.expect(std.mem.indexOf(u8, res.out, why) != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.out, "committed ") == null);
+        try std.testing.expect(std.mem.indexOf(u8, res.out, "1 manual") != null);
+        try std.testing.expectEqual(@as(u8, 1), res.rc);
+    }
+}
+
+test "commit: symlink-target keep syncs a plain-literal source written without a final newline" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try writeSymlinkFixture(io, &tmp, "/tmp/mox-old-target");
+    const h = try setup(a, io, &tmp, .{});
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    const live = try h.liveOf("mylink");
+    try Io.Dir.cwd().deleteFile(io, live);
+    try Io.Dir.cwd().symLink(io, "/tmp/mox-new-target", live, .{});
+
+    const res = try h.run(&.{ "mox", "commit", "--yes" });
+    try std.testing.expectEqual(@as(u8, 0), res.rc);
+    try std.testing.expectEqualStrings("/tmp/mox-new-target\n", try read(io, a, try h.srcOf("mylink")));
+}
+
 // -- generated-leaf keep --
 
 /// A generator source at `src/.config/gen.inc` producing one file per row,

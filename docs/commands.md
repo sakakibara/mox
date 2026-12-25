@@ -578,6 +578,12 @@ A partially owned file always routes per key, over its owned content
 only; one whose owned content resolved a secret is skipped (its record
 is a hash -- edit the source directly).
 
+A re-pointed symlink is kept by writing its new target into the source
+only when the source holds nothing but its current target line. A source
+with any other line, such as a directive or a region, and one whose
+target comes from a capture or a secret, is reported `manual: <path>
+(symlink target changed, but ...)` and left as it is.
+
 Two routed edits to one source that overlap and differ are never applied
 one over the other: the later hunk or key is manual, `conflicts with the
 edit routed from <unit> to <path>`. That covers the same data row edited
