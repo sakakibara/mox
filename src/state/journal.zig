@@ -1,5 +1,7 @@
-//! A run's journal, `pending/<id>.jsonl`: a header line, then one line per
-//! change the run made to its draft, in order.
+//! A run's journal, `pending/<id>.v3.jsonl`: a header line, then one line
+//! per change the run made to its draft, in order, each value in the form
+//! of a generation of `generation.version`. A `<id>.jsonl` journal is an
+//! earlier version's, its values in the form of version 2.
 //!
 //! The header is fsynced before anything else is written. A `displaced`
 //! line is fsynced too, after its blob, and before the change it backs up is
@@ -23,7 +25,27 @@ pub const Header = struct {
     expects_private: bool = false,
 };
 
-pub const MapName = enum { paths, residue, generators, flags, parts, displaced };
+pub const MapName = enum { paths, residue, link_residue, generators, flags, parts, displaced };
+
+/// The name a journal this version writes ends with.
+pub const suffix = ".v3.jsonl";
+
+/// The name an earlier version's journal ends with.
+pub const earlier_suffix = ".jsonl";
+
+/// The generation version a journal named `name` holds its values in, and
+/// the run id it names; null for a name that is no journal of this version
+/// or an earlier one, a later version's among them, which is left alone.
+pub fn named(name: []const u8) ?struct { id: []const u8, version: i128 } {
+    const found: struct { []const u8, i128 } = if (std.mem.endsWith(u8, name, suffix))
+        .{ name[0 .. name.len - suffix.len], generation.version }
+    else if (std.mem.endsWith(u8, name, earlier_suffix))
+        .{ name[0 .. name.len - earlier_suffix.len], 2 }
+    else
+        return null;
+    if (!@import("id.zig").isId(found[0])) return null;
+    return .{ .id = found[0], .version = found[1] };
+}
 
 pub const Op = struct {
     map: MapName,
@@ -131,6 +153,16 @@ pub fn parse(arena: std.mem.Allocator, bytes: []const u8) !?Parsed {
 fn strOf(v: ?json.Value) ?[]const u8 {
     const val = v orelse return null;
     return if (val == .string) val.string else null;
+}
+
+test "journal: a name says its version, this version's and an earlier one's" {
+    try std.testing.expectEqualStrings("20260101T000000Z", named("20260101T000000Z.v3.jsonl").?.id);
+    try std.testing.expectEqual(generation.version, named("20260101T000000Z.v3.jsonl").?.version);
+    try std.testing.expectEqualStrings("20260101T000000Z-2", named("20260101T000000Z-2.jsonl").?.id);
+    try std.testing.expectEqual(@as(i128, 2), named("20260101T000000Z-2.jsonl").?.version);
+    try std.testing.expect(named("20260101T000000Z.json") == null);
+    try std.testing.expect(named("20260101T000000Z.v4.jsonl") == null);
+    try std.testing.expect(named("x.jsonl") == null);
 }
 
 test "journal: header and ops round-trip, and a torn tail is ignored" {

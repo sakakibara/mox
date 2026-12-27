@@ -20,6 +20,76 @@ All notable changes to mox are documented here. The format follows
   (`OverlayOnTextFile`). A link whose target holds `mox:` directive text
   or capture syntax now reads it as such.
 
+### Changed
+- BREAKING: `mox rollback` refuses to put back a link whose snapshot
+  kept no target, `ERROR <path> (not restored: <reason>, so the snapshot
+  kept no target; re-apply its source, or recreate the link by hand)`,
+  and exits 1; it restored the target it had kept in clear. `mox
+  snapshot <id>`, rollback's lines and the quarantined journals `mox
+  doctor` lists print such a link as `link (not kept: <reason>)`, a link
+  a snapshot taken by an earlier mox holds as `link (kept by an earlier
+  mox; generation <id> keeps it under key <key>)`, or `journal <path>`
+  in place of `generation <id>` for a run read from its journal, never
+  its target, and a link whose target was kept as `link -> <target>`,
+  where rollback's lines said `the link it held points to <target>`. A
+  refused restore can be finished by hand from that listing, except a
+  link whose target was not kept or that an earlier mox kept. Right
+  after upgrading this reaches every link an earlier mox recorded, until
+  an apply records it again (see Upgrading). What mox keeps of a link it
+  cannot vouch for can outlive the link, after `mox remove`, `mox remove
+  --purge` or the notes taken on upgrade: a link you place at that path
+  later is then refused by `mox add` and `mox commit`, and a snapshot of
+  it keeps no target, until mox records something at that path. So is a
+  link at any path, moved or copied there, whose target is that of one
+  mox planted from a secret (`its target is one mox planted from a
+  secret`), while mox keeps that link's record, what its release left,
+  or a retained snapshot of it. To get such a link back, re-apply its
+  source, or recreate the link by hand.
+
+### Upgrading
+- mox state is now version 3. An earlier mox refuses it (`state written
+  by a newer mox (v3); upgrade mox to use <dir>`) and changes nothing. A
+  run of this version that did not finish leaves a `<id>.v3.jsonl`
+  journal, which an earlier mox neither reads nor deletes; the next
+  command of this version folds it, or moves it to `v2/quarantine/`
+  when an earlier mox committed since.
+- What an earlier mox wrote is kept as it is: the generations and
+  quarantined journals it left keep the link targets they hold, a
+  secret's included, until they age out (`MOX_SNAPSHOT_RETENTION`) or
+  you remove them (`mox uninstall --purge-snapshots`, or deleting the
+  state directory), and a journal it left unfinished is folded with
+  them, its entries as they are. No record or snapshot this version
+  takes holds such a target, and no command prints one. A link record an
+  earlier mox wrote is read without its target, as not saying whether a
+  secret built the link: until a `mox apply` whose source composes to
+  that same link records it again, removing or replacing the link keeps
+  no target of it, and `mox add` refuses it (`an earlier mox recorded a
+  link here without saying whether a secret built it`). `mox commit`
+  judges the record as that apply would mark it: it keeps a re-pointed
+  link whose source composes, with no secret, to the link the record
+  names, and refuses any other.
+- A link an earlier mox recorded and then released (by `mox remove`, a
+  tombstone, or a source that left the tree while the link stayed) left
+  nothing in its state, so it read as a link you made. The first
+  generation this version writes notes, once, every path a retained
+  generation of an earlier mox records as a link and the current one
+  does not, whether or not a link stands there now, and each command it
+  runs, until a generation it writes keeps these notes, notes every path
+  the attributes of the repo or the private layer tombstone (`released =
+  true`) where a link stands that mox holds no record of. A note refuses
+  only a link standing at its path or placed there later: removing or
+  replacing such a link keeps no target of it, and `mox add` and `mox
+  commit` refuse it (`an earlier mox kept a link here without saying
+  whether a secret built it`), until mox records the path again. A link
+  an earlier mox stopped managing that neither names, one whose source
+  left the tree while it stayed, still reads as a link you made. A link
+  `mox rollback` puts back from a snapshot an earlier mox took is
+  refused the same way until an apply records it. A path naming a link
+  an earlier mox recorded or released is judged as itself when mox
+  cannot look up the path it recorded, such as a hard link whose other
+  name is in a folder closed to mox: mox finds a link by its target
+  alone only when a secret built it.
+
 ### Fixed
 - `mox commit` no longer drops lines from a symlink's source when you
   keep a re-pointed link. A source holding more than its current target
@@ -57,7 +127,7 @@ All notable changes to mox are documented here. The format follows
   `when` line included, on every machine, and left a capture such as
   `<machine.home>` or `<env.X>` in the target as written. A
   `<secret:...>` in such a target, or in any symlink's overlay, now
-  resolves; as for any symlink, mox state keeps it.
+  resolves.
 - A symlink source keyed like a script (`.sh`, `.fish`, `.ps1`,
   `.zshrc`, ...) writes a capture's value into its link target as it
   is. mox encoded the value by the script's quoting rules: `mox apply`
@@ -95,15 +165,18 @@ All notable changes to mox are documented here. The format follows
   machine (for example, its source gained `# mox: when os=linux` and the
   machine is darwin) is removed by `mox apply`, as such a regular file
   is: `removed ~/x (composes to nothing)`, snapshot first, so `mox
-  rollback` puts the link back. `mox status` calls it `STALE` and `mox
-  apply --dry-run` says `would remove`. Before, apply skipped the link
-  and left it in place, and status called it `GATED`. A link under a
-  symlinked directory is still left in place. A link re-pointed, or
-  replaced by a file mox can read, since mox planted it is now drift:
-  `mox status` and `mox apply` exit 1 for it, as for any drift, and list
-  it in `--json` and `--porcelain` as `vanished`. Its report row says
-  `no longer composed; re-pointed` or `no longer composed; now a file`,
-  with `overwrite: remove the link` or `remove the file`.
+  rollback` puts the link back, unless the snapshot keeps no target of
+  it, as for a link planted from a secret or one an earlier mox
+  recorded that no apply has recorded again. `mox status` calls it
+  `STALE` and `mox apply --dry-run` says `would remove`. Before, apply
+  skipped the link and left it in place, and status called it `GATED`.
+  A link under a symlinked directory is still left in place. A link
+  re-pointed, or replaced by a file mox can read, since mox planted it
+  is now drift: `mox status` and `mox apply` exit 1 for it, as for any
+  drift, and list it in `--json` and `--porcelain` as `vanished`. Its
+  report row says `no longer composed; re-pointed` or `no longer
+  composed; now a file`, with `overwrite: remove the link` or `remove
+  the file`.
 - `mox status` reports a file mox wrote whose source has since become a
   symlink that composes to nothing on this machine as apply treats it:
   `STALE` while it holds what mox wrote, which apply removes, and
@@ -161,6 +234,61 @@ All notable changes to mox are documented here. The format follows
   directly)` and exits 1, by `--dry-run`, `--yes` and the prompt alike,
   without printing the target. It printed the target and, when kept,
   wrote it into the source.
+- mox state keeps no symlink target that holds a resolved
+  `<secret:...>`. The link's record, every snapshot of it (a link inside
+  a directory a snapshot keeps included) and the journal of a run that
+  did not finish keep the sha256 of its target alone, and mox judges the
+  link by that hash. A run that removes or replaces such a link says
+  `the snapshot keeps no target for <path>: its target held a secret mox
+  resolved, so rollback cannot restore it`, and a dry run says `would
+  not keep a target` wherever the run would keep one. A snapshot of the
+  link moved or copied elsewhere keeps no target either (`its target is
+  one mox planted from a secret`) while mox keeps the original's record,
+  what its release left, or a retained snapshot of it. mox state held
+  the target in clear, and `mox snapshot <id>`, `mox rollback` and `mox
+  doctor` printed it.
+- `mox add` and `add -r` refuse a link mox planted from a secret and
+  stopped managing while it stayed (by `mox remove`, a tombstone, a
+  source that left the tree, or a directory above it that became a
+  symlink), whatever it points to now: `mox add: <path>: mox planted a
+  link here from a secret, so adding it could put the value in the repo.
+  Write its source with the secret's reference, or pass
+  --cleartext-secrets to add it as it is`, and nothing is added. The
+  same holds once a file mox owns in part is written through the link,
+  or the link's source is renamed by case alone on a case-insensitive
+  volume, and for a link `mox rollback` puts back from a snapshot an
+  earlier mox took with no note that mox planted it (`an earlier mox
+  kept a link here without saying whether a secret built it`). The link
+  moved or copied elsewhere is refused by its target (`its target is one
+  mox planted from a secret`) while mox keeps the original's record,
+  what its release left, or a retained snapshot of it; after that a copy
+  is judged as one you made, as a copy of a file mox wrote a secret into
+  is. So is a copy whose only trace is in a retained generation mox
+  cannot read, which every run warns of and `mox doctor` reports.
+  `--cleartext-secrets` adds it. add wrote its target into the repo.
+- `mox add` judges a file or link by what mox keeps of every path that
+  names it: a spelling in another case on a case-insensitive volume, a
+  path through a symlinked directory, a hard link, or HOME given another
+  way. A refusal another path gives names that path: `a link mox planted
+  from a secret at <path>, which names this path, held a secret mox
+  resolved`, and so in `mox commit` and in a snapshot's reason. It added
+  `~/.CFG` though it refused `~/.cfg`.
+- `mox add` and `add -r` judge a live symlink as a link, never by the
+  file it points to, since they store the link's target, not that file:
+  a link standing where mox wrote a secret into a file is added, where
+  add refused it for that file's lines. `add --own` and `--disown`,
+  which capture the file through the link, judge it by what mox keeps of
+  the file the link points to; they judged the link's own path, and
+  added through a link the secret mox wrote into the file behind it.
+- `mox commit` reports a re-pointed link mox planted from a secret as
+  `manual: <path> (symlink target changed, but mox planted it from a
+  secret; keeping would put the value in the source -- edit the source
+  directly)` and exits 1, also when the source no longer resolves the
+  secret or mox stopped managing the link; a link mox cannot vouch for
+  otherwise reads `but an earlier mox recorded it without saying whether
+  a secret built it` or `but an earlier mox kept a link here without
+  saying whether a secret built it`. It printed the new target and, when
+  kept, wrote it into the source.
 
 ## [0.15.1] - 2026-12-20
 

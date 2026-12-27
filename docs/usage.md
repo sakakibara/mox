@@ -508,7 +508,10 @@ snapshot, since mox cannot tell them from a line holding a value it wrote,
 and a file mox kept no outline for keeps no line; the run names the file and
 what it left out, `apply --dry-run` says so first for a file apply
 overwrites, and rollback refuses such a copy, naming where it is. Every
-other file is kept as it is.
+other file is kept as it is. A link mox planted from a resolved secret is
+kept by the sha256 of its target alone, and so is one an earlier mox
+recorded until an apply records it again; the run names it, and rollback
+refuses it: re-apply its source, or recreate the link by hand.
 
 A [partially owned file](#a-file-a-program-also-writes) is not whole-file
 restored -- that would clobber what the program wrote since the snapshot.

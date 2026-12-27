@@ -233,6 +233,41 @@ refused too. `--cleartext-secrets` adds the file as it is. This guards only
 the path mox wrote: a copy of the file under another name is added as it
 is.
 
+A live symlink is judged as a link, never by the file it points to, since
+`add` and `-r` store its target, not that file; only `--own` and `--disown`,
+which capture that file through the link, judge the file, by what mox keeps
+of the file the link points to. A link mox cannot vouch that no secret built
+(see [snapshot](#snapshot--rollback)) -- one mox planted from a resolved
+secret, or one an earlier mox kept without saying whether a secret built it
+-- that mox stopped managing while it stayed is refused the same way,
+whatever it points to now, since mox keeps only the sha256 of its target and
+nothing to tell a re-point from the link it planted: `mox add: <path>: mox
+planted a link here from a secret, so adding it could put the value in the
+repo. Write its source with the secret's reference, or pass
+--cleartext-secrets to add it as it is`, with `an earlier mox recorded a
+link here without saying whether a secret built it` in place of the first
+clause for a record an earlier mox wrote, and `an earlier mox kept a link
+here without saying whether a secret built it` where only a note of such a
+link is left. `-r` judges links too. A link or file is judged by what mox
+keeps of every path that names it -- the path given, or one whose file is
+the same file, read without following a link at the end: another spelling on
+a case-insensitive volume, a path through a symlinked directory, a hard
+link, HOME given another way -- and no path is respelled; a path mox cannot
+look up, such as one in a folder closed to it, names only itself. A refusal
+another path's record or note gives names that path in place of the first
+clause, `a link mox planted from a secret at <path>, which names this path,
+held a secret mox resolved`, or `an earlier mox recorded a link at <path>,
+which names this path, without saying whether a secret built it` (`kept` for
+a note), and holds while that path names this one. A link at any path, moved
+or copied there, whose target is that of a link mox planted from a secret is
+refused with `its target is one mox planted from a secret` in place of the
+first clause, while mox keeps that link's record, what its release left, or
+a snapshot of it that is still retained; after that a copy is judged as one
+you made, as a copy of a file mox wrote a secret into is. So is a copy whose
+only trace is in a retained generation mox cannot read, which every run
+warns of and `doctor` reports. Once mox records the path again, a later
+release of it refuses nothing unless the new record would.
+
 A plain `add` of a target whose source declares ownership is refused.
 Adding a path a tombstone released removes the tombstone. A command that
 would rewrite an `.mox/attributes.toml` holding a comment is refused
@@ -281,17 +316,20 @@ entry. Every machine's apply then forgets the path's records and leaves its
 file alone; a released generator's leaves stay too, forgotten. mox forgets
 the path's applied state here as well, so a later re-add starts from first
 contact, except that a record of a secret mox wrote into the file stays,
-so that `mox add` can refuse to put the value into the repo;
+and so does the sha256 of a link's target mox cannot vouch no secret built
+(see [snapshot](#snapshot--rollback)), so that `mox add` can refuse to put
+the value into the repo;
 `mox add` or `mox mv` onto the path removes the tombstone, and
 tombstones are never pruned otherwise.
 
 `--purge` deletes the live file here, snapshotting it first (a
-generator's produced files likewise), and leaves no tombstone, so every
-other machine's apply removes its unedited copy too; it is refused for a
-partially owned file (the live remainder is not mox's to delete). A
-private-only file is forgotten here with no tombstone, its entry dropped
-from the private layer's attributes. A repo file the private layer still
-varies with overlays or regions is refused; remove those first.
+generator's produced files likewise; a link as any snapshot keeps one),
+and leaves no tombstone, so every other machine's apply removes its
+unedited copy too; it is refused for a partially owned file (the live
+remainder is not mox's to delete). A private-only file is forgotten here
+with no tombstone, its entry dropped from the private layer's
+attributes. A repo file the private layer still varies with overlays or
+regions is refused; remove those first.
 
 <!-- generated: flags remove -->
 | Flag | Description |
@@ -424,12 +462,14 @@ A file mox previously wrote, or a link it planted, whose source now
 composes to nothing (an emptied data set, a region gated away, a head
 `when` false on this machine) is removed rather than left as a stale copy
 (`removed ~/x (composes to nothing)`) -- snapshot-first, so `mox rollback`
-recovers it. One edited since mox wrote it, or a link since re-pointed or
-replaced by a file, is not deleted silently: it is reported as drift and
-kept until resolved; such a link's drift row says what stands there
-(`no longer composed; re-pointed`, `no longer composed; now a file`). A
-directory, a special file, or a file mox cannot read standing where the
-link was is left alone, and so is a link under a symlinked directory.
+recovers it, except a link whose target the snapshot does not keep (see
+[snapshot](#snapshot--rollback)). One edited since mox wrote it, or a link
+since re-pointed or replaced by a file, is not deleted silently: it is
+reported as drift and kept until resolved; such a link's drift row says
+what stands there (`no longer composed; re-pointed`, `no longer composed;
+now a file`). A directory, a special file, or a file mox cannot read
+standing where the link was is left alone, and so is a link under a
+symlinked directory.
 See `docs/dsl.md` (Empty output) and `keep-empty`.
 A file whose source left the tree -- deleted, moved by `mox mv`, or
 released by `mox remove` -- converges the same way (see
@@ -586,15 +626,26 @@ A partially owned file always routes per key, over its owned content
 only; one whose owned content resolved a secret is skipped (its record
 is a hash -- edit the source directly).
 
-A re-pointed symlink is kept by writing its new target into the source
-only when the source holds nothing but its current target line. A source
-with any other line, such as a directive or a region, and one whose
-target comes from a capture or a secret, is reported `manual: <path>
-(symlink target changed, but ...)` and left as it is. So is a link whose
-new target holds a value the run resolved, in any form mox writes it in
-or without the whitespace at its edges when at least 8 bytes are left:
-`its target may hold a secret: a target holding the value of
-<secret:URI>`, and the target is not printed.
+A re-pointed symlink is kept by writing its new target into the source only
+when the source holds nothing but its current target line. A source with any
+other line, such as a directive or a region, and one whose target comes from
+a capture or a secret, is reported `manual: <path> (symlink target changed,
+but ...)` and left as it is. So is a link whose new target holds a value the
+run resolved, in any form mox writes it in or without the whitespace at its
+edges when at least 8 bytes are left: `its target may hold a secret: a
+target holding the value of <secret:URI>`, and the target is not printed. So
+is a link mox cannot vouch that no secret built, judged by its record,
+rolled back or not, as the next apply marks it, or by what its release left
+(see [snapshot](#snapshot--rollback)): `but mox planted it from a secret;
+keeping would put the value in the source`, `but an earlier mox recorded it
+without saying whether a secret built it`, or, where no record says so, `but
+an earlier mox kept a link here without saying whether a secret built it`; a
+reason another path gives names that path, as `add` says it, and ends
+`keeping could put the value in the source` where it is a secret, since the
+link judged may be one you made. So is a link whose target is that of one
+mox planted from a secret, while `add` would refuse it for that: `but its
+target is one mox planted from a secret; keeping would put the value in the
+source`.
 
 Two routed edits to one source that overlap and differ are never applied
 one over the other: the later hunk or key is manual, `conflicts with the
@@ -1313,7 +1364,8 @@ read and the one read in its place (`--fix` commits a generation that
 follows the readable one, so `current` names one that reads; it has no file
 to move when the generation's file is gone), a run recovered from its
 journal, an owned record whose canonical text is gone, and every file in
-`v2/quarantine/`, a quarantined journal's displaced entries listed with it,
+`v2/quarantine/`, a quarantined journal's displaced entries listed with it
+(this version's or an earlier one's, each link as `mox snapshot` lists one),
 and `left for a reader: N generation(s) and M blob(s)`, what a commit's
 cleanup did not delete because another mox was reading the state, judged
 by the retention that commit pruned to (`(pruning to K)`), which a later
@@ -1351,7 +1403,50 @@ the directory's entries indented beneath it. A masked copy (below) adds
 `(masked: S secret slot(s), N line(s) not kept)`, one masked at a partially
 owned file's secret keys `(masked at its owned secret paths)`, and an entry
 of which no line was kept reads `file not kept: every line may hold a secret
-mox wrote`. A refused restore can be finished by hand from it.
+mox wrote`. A link whose target was not kept (below) reads `link (not kept:
+<reason>)`, and a link a snapshot taken by an earlier mox holds reads `link
+(kept by an earlier mox; generation <id> keeps it under key <key>)`, or
+`journal <path>` in place of `generation <id>` for a run recovery reads
+from its journal, its target not printed, since an earlier mox kept a
+target a secret built too. A refused restore can be finished by hand from
+it, except a link whose target was not kept or that an earlier mox kept:
+re-apply its source, or recreate the link by hand.
+
+A link is kept with its target only when mox can vouch that no secret built
+it: its record says mox resolved no secret into its target, or mox holds no
+record of a link there and no note that one it could not vouch for stands
+there (a link you made), and its target is not one mox planted from a secret
+(below). Any other link is kept by the sha256 of its target alone: one mox
+planted from a resolved secret (`its target held a secret mox resolved`),
+re-pointed since or not, and one an earlier mox recorded that no apply has
+recorded again (`an earlier mox recorded it without saying whether a secret
+built it`). mox keeps such a note when it stops managing either while the
+link stays, records a file it owns in part through it, or sees its source
+renamed by case alone on a case-insensitive volume; when it restores a link
+an earlier mox kept that no record says mox planted; and on upgrade, since
+an earlier mox kept nothing of a link it released: once, at every path a
+retained generation of an earlier mox records as a link and the current one
+does not, whether or not a link stands there, and, by each command until a
+generation keeps these notes, at every path the attributes of the repo or
+the private layer tombstone where a link stands that mox holds no record of
+(`an earlier mox kept a link here without saying whether a secret built
+it`). Such a note refuses only a link standing at its path or placed there
+later. A link an earlier mox stopped managing that neither names, one whose
+source left the tree while it stayed, reads as a link you made. The note
+goes only when mox records a link there again, or that very link, the same
+target, under any path that names it, or another record where no link
+stands, so one outliving its link (after `remove`, `remove --purge`, or the
+notes taken on upgrade) refuses a link you place there later. Every path
+that names the same link judges it, as `add` judges one (above), the reason
+another path gives naming that path, and a link at any path, moved or copied
+there, whose target is that of one mox planted from a secret is kept the
+same way (`its target is one mox planted from a secret`), for as long as
+`add` refuses it. The command names such a link once the run commits, `the
+snapshot keeps no target for <path>: <reason>, so rollback cannot restore
+it`, and `--dry-run` says `would not keep a target` wherever the run would
+keep one: a link apply re-points, replaces or removes, one inside a
+directory it replaces, one an exact directory sweeps, and a generated
+file's.
 
 A snapshot this version takes holds no secret slot mox wrote through a
 secret reference, and mox tells which files to mask from what it recorded,
@@ -1384,13 +1479,14 @@ file mox managed whole), or, for a file a rollback replaces with a file,
 `rollback fills them only from a file mox last wrote that holds the same
 secret lines`. `apply --dry-run` prints the same line, with `would not
 keep`, for a file apply overwrites or replaces with a symlink; for a
-removal the line follows the run. A copy loses content only in a command
-that discards it on purpose: `apply --overwrite`, `remove --purge`,
-rollback, and a removal or link replacement of a file mox wrote. A
-partially owned file's snapshot keeps the file with the values under its
-secret-bearing owned keys masked; while the path still holds a provenance
-from being managed whole with a secret, the snapshot is that whole file's
-masked copy instead.
+removal the line follows the run. A file's copy loses content only in a
+command that discards it on purpose: `apply --overwrite`, `remove --purge`,
+rollback, and a removal or link replacement of a file mox wrote; a link's
+copy loses its target wherever mox cannot vouch that no secret built it
+(above). A partially owned file's snapshot keeps the file with the values
+under its secret-bearing owned keys masked; while the path still holds a
+provenance from being managed whole with a secret, the snapshot is that
+whole file's masked copy instead.
 
 `rollback [<id>]` restores live files from one, defaulting to the newest
 and announcing which it took. A partially owned file is never whole-file
@@ -1401,14 +1497,19 @@ were secret-masked is refused -- re-apply the source instead. A symlink mox
 planted at a live path is replaced like any file mox wrote; an entry whose
 live path is a symlink mox did not plant, lies below a symlinked directory,
 or is a directory where a symlink now sits, is not restored: rollback names
-the live path and where its content is (the kept copy, the link's target,
-or the run's id and key for a directory), and exits 1. A run notes which of
-the symlinks it displaced mox had planted. A restored link it notes is
-drift until applied again: `status` reports it `DRIFT`, and only `apply
---overwrite` replaces it, never writing through it; where its source
-composes to nothing, it is left in place and reads `GATED`, as a restored
-file there does. Any other restored link is left with no record, so a link
-the user made reads as drift, as before.
+the live path and where its content is (the kept copy, the link as `mox
+snapshot` lists it, or the run's id and key for a directory), and exits 1.
+A link whose target the snapshot did not keep is refused, `(not restored:
+<reason>, so the snapshot kept no target; re-apply its source, or recreate
+the link by hand)`. A run notes which of the symlinks it displaced mox had
+planted. A restored link it notes is drift until applied again: `status`
+reports it `DRIFT`, and only `apply --overwrite` replaces it, never writing
+through it; where its source composes to nothing, it is left in place and
+reads `GATED`, as a restored file there does. Any other restored link is
+left with no record, so a link the user made reads as drift, as before. A
+link a snapshot taken by an earlier mox holds is restored too, and counts
+as one an earlier mox recorded, noted or not, until an apply records it
+again, so `add` and `commit` refuse it meanwhile.
 A restored file no longer counts as a link. A directory entry is recreated
 where absent with the modes it recorded, never replacing a live directory,
 and its modes are set after everything inside it is restored. Before

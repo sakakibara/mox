@@ -17,7 +17,7 @@ const state = @import("../state/root.zig");
 pub const Ctx = struct {
     home: []const u8,
     /// The run's draft: it keeps what is removed, and a link mox planted is
-    /// noted as one.
+    /// noted as one (`Draft.keepLink`).
     st: *state.Draft,
     /// Live paths the tree plants as symlinks: nothing below one is removed.
     links: ?*const std.StringHashMap(void) = null,
@@ -39,7 +39,7 @@ pub const Snap = union(enum) {
     /// A file whose copy the caller judged before it forgot the records
     /// that say how to keep it.
     copy: state.Copy,
-    /// A symlink to this target.
+    /// A symlink to this target, kept as `Draft.keepLink` keeps it.
     link: []const u8,
     /// A directory, snapshotted whole.
     tree,
@@ -69,13 +69,11 @@ pub fn remove(arena: std.mem.Allocator, io: Io, c: Ctx, live_path: []const u8, s
     const saved: anyerror!void = switch (snap) {
         .file => |bytes| c.st.keepPrior(c.home, live_path, bytes, c.next),
         .copy => |cp| c.st.keepCopy(c.home, live_path, cp, c.next),
-        .link => |target| c.st.saveSymlink(c.home, live_path, target),
+        .link => |target| c.st.keepLink(c.home, live_path, target),
         .tree => snapshot.saveTree(arena, io, c.st, c.home, live_path),
         .taken_tree, .taken_file, .special => {},
     };
     saved catch |e| return .{ .failed = reasonOf(arena, "snapshot failed, not removing", e) };
-    if (snap == .link) notePlanted(c, live_path, snap.link) catch |e|
-        return .{ .failed = reasonOf(arena, "snapshot failed, not removing", e) };
     // The snapshot took time: the directories above may have moved since.
     if (parent_link.through(io, c.home, live_path, c.links)) return .{ .left = parent_link.reason };
     if (c.expect) |want| if (!holds(arena, io, live_path, want)) return .changed;
@@ -99,11 +97,6 @@ pub fn remove(arena: std.mem.Allocator, io: Io, c: Ctx, live_path: []const u8, s
     };
     deleted catch |e| return .{ .failed = reasonOf(arena, "could not remove", e) };
     return .removed;
-}
-
-fn notePlanted(c: Ctx, live_path: []const u8, target: []const u8) !void {
-    const rec = c.st.readSymlinkRecord(live_path) orelse return;
-    if (applied.sameSymlinkTarget(rec.target, target)) try c.st.notePlanted(c.home, live_path, target, rec.part);
 }
 
 fn holds(arena: std.mem.Allocator, io: Io, live_path: []const u8, want: []const u8) bool {

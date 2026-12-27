@@ -18,6 +18,7 @@ const id_mod = @import("id.zig");
 const durable = @import("durable.zig");
 const lock = @import("lock.zig");
 const write_mod = @import("../apply/write.zig");
+const identity = @import("../apply/identity.zig");
 const secret_cache = @import("../secret/cache.zig");
 
 const Generation = generation.Generation;
@@ -76,8 +77,9 @@ pub const Store = struct {
         return std.fmt.allocPrint(arena, "{s}{c}{s}.json", .{ s.gen, std.fs.path.sep, id });
     }
 
+    /// Where this version writes the journal of run `id`.
     pub fn journalPath(s: Store, arena: std.mem.Allocator, id: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(arena, "{s}{c}{s}.jsonl", .{ s.pending, std.fs.path.sep, id });
+        return std.fmt.allocPrint(arena, "{s}{c}{s}{s}", .{ s.pending, std.fs.path.sep, id, journal.suffix });
     }
 
     pub fn idDirs(s: Store) id_mod.Dirs {
@@ -126,7 +128,13 @@ pub const Draft = struct {
     exhausted: bool = false,
     jnl: ?journal.Journal = null,
     /// Generations recovery folded in memory only, with writes off.
-    unwritten: []const Generation = &.{},
+    unwritten: []const @import("recovery.zig").Unwritten = &.{},
+    /// The identities of the recorded paths, read once (`fileRecordPaths`).
+    record_index: ?*RecordIndex = null,
+    /// The hashes the hash rule refuses, built on the first judgment and
+    /// kept as the records, residue and snapshots they come from change
+    /// (`secretTarget`).
+    not_vouching: ?*NotVouching = null,
     run_id: ?[]const u8 = null,
     changed: bool = false,
     committed: bool = false,
@@ -156,10 +164,6 @@ pub const Draft = struct {
 
     fn ownedRec(d: *const Draft, live: []const u8) ?generation.OwnedRec {
         return (d.entry(live) orelse return null).owned;
-    }
-
-    fn linkRec(d: *const Draft, live: []const u8) ?generation.LinkRec {
-        return (d.entry(live) orelse return null).link;
     }
 
     /// The content hash of the whole file mox last wrote at `live`.
@@ -211,25 +215,19 @@ pub const Draft = struct {
 
     /// The symlink record for `live`, rolled back or not.
     pub fn readSymlinkRecord(d: *const Draft, live: []const u8) ?applied.SymlinkRecord {
-        const e = d.entry(live) orelse return null;
-        const l = d.linkRec(live) orelse return null;
-        return .{ .target = l.target, .rolled_back = l.rolled_back, .part = e.part };
+        return generation.linkRecordOf(d.entry(live) orelse return null);
     }
 
-    /// The target mox last applied at `live`; a link rollback put back is not
-    /// one it applied.
-    pub fn readSymlink(d: *const Draft, live: []const u8) ?[]const u8 {
+    /// The record of the link mox last applied at `live`; a link rollback
+    /// put back is not one it applied.
+    pub fn readSymlink(d: *const Draft, live: []const u8) ?applied.SymlinkRecord {
         const r = d.readSymlinkRecord(live) orelse return null;
-        return if (r.rolled_back) null else r.target;
+        return if (r.rolled_back) null else r;
     }
 
     /// The target of the symlink at `live` when mox planted it.
     pub fn plantedLink(d: *const Draft, live: []const u8) !?[]const u8 {
-        const recorded = d.readSymlink(live) orelse return null;
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const n = Io.Dir.cwd().readLink(d.io, live, &buf) catch return null;
-        if (!applied.sameSymlinkTarget(buf[0..n], recorded)) return null;
-        return try d.arena.dupe(u8, buf[0..n]);
+        return d.liveLinkOf(d.readSymlink(live) orelse return null, live);
     }
 
     /// The target of the symlink at `live` when it is one mox planted that
@@ -237,10 +235,162 @@ pub const Draft = struct {
     pub fn rolledBackLink(d: *const Draft, live: []const u8) !?[]const u8 {
         const rec = d.readSymlinkRecord(live) orelse return null;
         if (!rec.rolled_back) return null;
+        return d.liveLinkOf(rec, live);
+    }
+
+    /// The target of the symlink at `live` when `rec` matches it.
+    fn liveLinkOf(d: *const Draft, rec: applied.SymlinkRecord, live: []const u8) !?[]const u8 {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const n = Io.Dir.cwd().readLink(d.io, live, &buf) catch return null;
-        if (!applied.sameSymlinkTarget(buf[0..n], rec.target)) return null;
+        if (!rec.matches(buf[0..n])) return null;
         return try d.arena.dupe(u8, buf[0..n]);
+    }
+
+    /// The link residue at `live`: a link mox cannot vouch no secret built
+    /// may stand there (`generation.LinkResidue`).
+    pub fn linkResidue(d: *const Draft, live: []const u8) ?generation.LinkResidue {
+        return d.gen.link_residue.get(live);
+    }
+
+    /// Why a link at `live` is not vouched for as one no secret built, by
+    /// the identity rule: every link record and link residue whose path
+    /// names that link -- `live` itself, or a path whose identity, read
+    /// without following a link, is the link's (another spelling on a
+    /// case-insensitive volume, a symlinked parent, a hard link) -- judges
+    /// it, and any that says a secret built it, or does not say, refuses to
+    /// vouch; a path whose identity cannot be read names only itself. At
+    /// one path a link record judges, else a link residue. By the hash
+    /// rule, a link whose target hashes as that of a link record or residue
+    /// marked secret, or of a link a retained snapshot keeps for that
+    /// reason, is not vouched for either. Null when vouched for. Only link
+    /// records, link residue and snapshots judge it, never a record of
+    /// another kind, and never what the link points to.
+    pub fn linkNotKept(d: *Draft, live: []const u8) !?generation.LinkReason {
+        return d.linkNotKeptAs(live, null, false);
+    }
+
+    /// `linkNotKept`, with `live`'s own link record judged, when `composed`,
+    /// a target that composes now, matches it, by that composition instead,
+    /// `secret` when a secret built it: by the mark the next apply records.
+    pub fn linkNotKeptAs(d: *Draft, live: []const u8, composed: ?[]const u8, secret: bool) !?generation.LinkReason {
+        var why = reasonOf(d.notKeptAt(live), null);
+        if (composed) |c| if (d.readSymlinkRecord(live)) |r| if (r.matches(c)) {
+            why = if (secret) .{ .why = .secret } else null;
+        };
+        if (try d.secretTarget(live)) why = worse(why, .{ .why = .secret_target });
+        const id = identity.of(d.io, live, .no_follow) orelse return why;
+        for ([_][]const []const u8{ d.gen.paths.keys(), d.gen.link_residue.keys() }) |keys| for (keys) |k| {
+            if (std.mem.eql(u8, k, live)) continue;
+            if (d.readSymlinkRecord(k) == null and !d.gen.link_residue.contains(k)) continue;
+            const kid = identity.of(d.io, k, .no_follow) orelse continue;
+            if (std.meta.eql(kid, id)) why = worse(why, reasonOf(d.notKeptAt(k), k));
+        };
+        return why;
+    }
+
+    /// The hash rule for the link at `live`: whether its target hashes as
+    /// that of another path's link record or residue marked secret, or of a
+    /// link a retained snapshot keeps no target of for a secret.
+    fn secretTarget(d: *Draft, live: []const u8) !bool {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = Io.Dir.cwd().readLink(d.io, live, &buf) catch return false;
+        if (d.not_vouching == null) {
+            const set = try d.arena.create(NotVouching);
+            set.* = .empty;
+            d.not_vouching = set;
+            for (d.gen.paths.keys()) |k| try d.reindex(k, .record);
+            for (d.gen.link_residue.keys()) |k| try d.reindex(k, .residue);
+            for (d.gen.displaced.values()) |e| try d.indexSnapshot(e);
+            for (d.unwritten) |u| for (u.gen.displaced.values()) |e| try d.indexSnapshot(e);
+            for ((try d.generations()).gens) |g| for (g.gen.displaced.values()) |e| try d.indexSnapshot(e);
+        }
+        const at = d.not_vouching.?.get(applied.linkHash(buf[0..n])) orelse return false;
+        for (at.items) |e| if (e.kind == .snapshot or !std.mem.eql(u8, e.key, live)) return true;
+        return false;
+    }
+
+    /// The hash of the link record or the link residue at `key`, when it is
+    /// marked secret.
+    fn secretHashAt(d: *const Draft, key: []const u8, kind: NotVouchingKind) ?Hex {
+        return switch (kind) {
+            .record => blk: {
+                const r = generation.linkRecordOf(d.gen.paths.get(key) orelse return null) orelse return null;
+                break :blk if (r.mark() == .secret) r.sha256 else null;
+            },
+            .residue => blk: {
+                const r = d.gen.link_residue.get(key) orelse return null;
+                break :blk if (r.secret) r.sha256 else null;
+            },
+            .snapshot => null,
+        };
+    }
+
+    /// Take what `key`'s link record or residue gives the hash rule out of
+    /// `not_vouching`, before it changes.
+    fn unindex(d: *Draft, key: []const u8, kind: NotVouchingKind) void {
+        const set = d.not_vouching orelse return;
+        const list = set.getPtr(d.secretHashAt(key, kind) orelse return) orelse return;
+        for (list.items, 0..) |e, i| if (e.kind == kind and std.mem.eql(u8, e.key, key)) {
+            _ = list.swapRemove(i);
+            return;
+        };
+    }
+
+    /// Put what `key`'s link record or residue gives the hash rule into
+    /// `not_vouching`, once it has changed.
+    fn reindex(d: *Draft, key: []const u8, kind: NotVouchingKind) !void {
+        try d.indexHash(d.secretHashAt(key, kind) orelse return, key, kind);
+    }
+
+    /// Put the hash of `e`, a displaced link kept with no target for a
+    /// secret, into `not_vouching`.
+    fn indexSnapshot(d: *Draft, e: generation.Displaced) !void {
+        if (e.type != .link or e.not_kept != .secret) return;
+        try d.indexHash(e.sha256 orelse return, "", .snapshot);
+    }
+
+    fn indexHash(d: *Draft, hash: Hex, key: []const u8, kind: NotVouchingKind) !void {
+        const set = d.not_vouching orelse return;
+        const gop = try set.getOrPut(d.arena, hash);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(d.arena, .{ .key = key, .kind = kind });
+    }
+
+    /// What `live`'s own link record says, else its link residue.
+    fn notKeptAt(d: *const Draft, live: []const u8) ?generation.NotKept {
+        if (d.readSymlinkRecord(live)) |r| return notKeptOf(r.mark());
+        const res = d.linkResidue(live) orelse return null;
+        return if (res.secret) .secret else .unmarked_residue;
+    }
+
+    /// Every path whose records judge the file at `live` by the identity
+    /// rule: `live`, then each recorded path, or one holding residue, whose
+    /// identity read without following a link is that of the file at
+    /// `live`, read following one when `follow`; a path whose identity
+    /// cannot be read names only itself. Asked before the run changes any
+    /// record: the identities of those paths are read once, on the first
+    /// call.
+    pub fn fileRecordPaths(d: *Draft, live: []const u8, follow: bool) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        try out.append(d.arena, live);
+        const id = identity.of(d.io, live, if (follow) .follow else .no_follow) orelse return out.items;
+        const index = try d.recordIndex();
+        if (index.get(id)) |ks| for (ks.items) |k| if (!contains(out.items, k)) try out.append(d.arena, k);
+        return out.items;
+    }
+
+    fn recordIndex(d: *Draft) !*const RecordIndex {
+        if (d.record_index) |i| return i;
+        const index = try d.arena.create(RecordIndex);
+        index.* = .empty;
+        for ([_][]const []const u8{ d.gen.paths.keys(), d.gen.residue.keys() }) |keys| for (keys) |k| {
+            const id = identity.of(d.io, k, .no_follow) orelse continue;
+            const gop = try index.getOrPut(d.arena, id);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(d.arena, k);
+        };
+        d.record_index = index;
+        return index;
     }
 
     /// The provenance blob kept for `live`: its file record's, else residue.
@@ -359,17 +509,45 @@ pub const Draft = struct {
         return std.mem.eql(u8, x.written(), y.written());
     }
 
+    /// Record `e` at `key`, by the residue rule: a link record clears the
+    /// link residue there, and so does a record of another kind where no
+    /// symlink stands; one written through a symlink clears nothing, and
+    /// turns a link record it replaces that does not vouch for its link
+    /// into a link residue, since that link still stands.
     pub fn setPath(d: *Draft, key: []const u8, e: PathEntry) !void {
+        if (e.kind == .link) {
+            try d.clearLinkResidue(key);
+        } else if (d.linkStands(key)) {
+            if (d.gen.paths.get(key)) |old| if (residueOf(old)) |r| try d.setLinkResidue(key, r);
+        } else try d.clearLinkResidue(key);
         const v = try generation.pathEntryValue(d.arena, e);
         if (d.gen.paths.get(key)) |old| if (same(d.arena, try generation.pathEntryValue(d.arena, old), v)) return;
         try d.log(.paths, key, v, false);
+        d.unindex(key, .record);
         try d.gen.paths.put(d.arena, key, e);
+        try d.reindex(key, .record);
     }
 
     fn deletePath(d: *Draft, key: []const u8) !void {
-        if (!d.gen.paths.contains(key)) return;
+        return d.dropRecord(key, key);
+    }
+
+    /// Drop the record at `key`, by the residue rule: a link record that
+    /// does not vouch for its link becomes a link residue at `twin`, the
+    /// path the link stands at (`key`, or the path `key` is the same file
+    /// as), while a symlink stands there.
+    fn dropRecord(d: *Draft, key: []const u8, twin: []const u8) !void {
+        const old = d.gen.paths.get(key) orelse return;
+        if (residueOf(old)) |r| if (d.linkStands(twin)) try d.setLinkResidue(twin, r);
         try d.log(.paths, key, null, false);
+        d.unindex(key, .record);
         _ = d.gen.paths.orderedRemove(key);
+    }
+
+    /// Whether a symlink stands at `live`, judged without following it.
+    fn linkStands(d: *const Draft, live: []const u8) bool {
+        const st = Io.Dir.cwd().statFile(d.io, live, .{ .follow_symlinks = false }) catch return false;
+        return st.kind == .sym_link;
     }
 
     fn setResidue(d: *Draft, live: []const u8, h: Hex) !void {
@@ -382,6 +560,73 @@ pub const Draft = struct {
         if (!d.gen.residue.contains(live)) return;
         try d.log(.residue, live, null, false);
         _ = d.gen.residue.orderedRemove(live);
+    }
+
+    /// Note that a link at `live` is not vouched for, as `r` says.
+    pub fn setLinkResidue(d: *Draft, live: []const u8, r: generation.LinkResidue) !void {
+        return d.writeLinkResidue(live, r, false);
+    }
+
+    /// Before a link not vouched for is planted at `live`: drop the link
+    /// record there and note the link residue `r` in its place, durably, so
+    /// a run killed before the link's own record clears it leaves the link
+    /// not vouched for, never vouched for by an earlier plain record. What
+    /// it replaced is returned for `unnotePlanting`.
+    pub fn notePlanting(d: *Draft, live: []const u8, r: generation.LinkResidue) !Planting {
+        const before: Planting = .{ .record = if (d.readSymlinkRecord(live) != null) d.entry(live) else null, .residue = d.linkResidue(live) };
+        if (before.record != null) {
+            try d.log(.paths, live, null, false);
+            d.unindex(live, .record);
+            _ = d.gen.paths.orderedRemove(live);
+        }
+        try d.writeLinkResidue(live, r, true);
+        return before;
+    }
+
+    /// Put back what `notePlanting` replaced at `live`, the link it noted
+    /// having failed to stand: no link was planted, so nothing is left to
+    /// judge.
+    pub fn unnotePlanting(d: *Draft, live: []const u8, before: Planting) !void {
+        if (before.residue) |r| try d.writeLinkResidue(live, r, false) else try d.clearLinkResidue(live);
+        if (before.record) |e| {
+            try d.log(.paths, live, try generation.pathEntryValue(d.arena, e), false);
+            d.unindex(live, .record);
+            try d.gen.paths.put(d.arena, live, e);
+            try d.reindex(live, .record);
+        }
+    }
+
+    /// Note an unmarked link residue at each path of `released`, the paths
+    /// the attributes of the repo and the private layer tombstone, where a
+    /// symlink stands with no link record and no link residue, unless the
+    /// generation says that was done (`tombstones_seeded`), then say so: an
+    /// earlier version's `mox remove` kept nothing else of a link it
+    /// released. Held in the generation the run commits, if it commits one.
+    pub fn seedTombstones(d: *Draft, released: []const []const u8) !void {
+        if (d.gen.tombstones_seeded) return;
+        for (released) |live| {
+            if (d.readSymlinkRecord(live) != null or d.linkResidue(live) != null) continue;
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const n = Io.Dir.cwd().readLink(d.io, live, &buf) catch continue;
+            try d.gen.link_residue.put(d.arena, live, .{ .sha256 = applied.linkHash(buf[0..n]) });
+            try d.reindex(live, .residue);
+        }
+        d.gen.tombstones_seeded = true;
+    }
+
+    fn writeLinkResidue(d: *Draft, live: []const u8, r: generation.LinkResidue, sync: bool) !void {
+        if (d.gen.link_residue.get(live)) |old| if (std.meta.eql(old, r)) return;
+        try d.log(.link_residue, live, try generation.linkResidueValue(d.arena, r), sync);
+        d.unindex(live, .residue);
+        try d.gen.link_residue.put(d.arena, live, r);
+        try d.reindex(live, .residue);
+    }
+
+    fn clearLinkResidue(d: *Draft, live: []const u8) !void {
+        if (!d.gen.link_residue.contains(live)) return;
+        try d.log(.link_residue, live, null, false);
+        d.unindex(live, .residue);
+        _ = d.gen.link_residue.orderedRemove(live);
     }
 
     fn setGenerator(d: *Draft, key: []const u8, g: generation.GeneratorEntry) !void {
@@ -481,6 +726,7 @@ pub const Draft = struct {
             try d.log(.residue, k, null, false);
             _ = d.gen.residue.orderedRemove(k);
         }
+        for (try d.arena.dupe([]const u8, d.gen.link_residue.keys())) |k| try d.clearLinkResidue(k);
         for (try d.arena.dupe([]const u8, d.gen.generators.keys())) |k| try d.deleteGenerator(k);
         for (try d.arena.dupe([]const u8, d.gen.flags.keys())) |k| {
             try d.log(.flags, k, null, false);
@@ -506,32 +752,70 @@ pub const Draft = struct {
         try d.setPath(live, .{ .part = d.part, .source_key = source_key, .kind = .owned, .owned = o });
     }
 
-    pub fn recordSymlink(d: *Draft, live: []const u8, target: []const u8, source_key: ?[]const u8) !void {
-        return d.writeLink(live, target, false, d.part, source_key, false);
+    /// Record that mox planted, at `live`, a link to `target` from the
+    /// source keyed `source_key`; `segments` are the target's provenance
+    /// (`prov_map.linkTarget`), and a secret among them keeps the target out
+    /// of the record.
+    pub fn recordLink(d: *Draft, live: []const u8, target: []const u8, segments: []const prov_map.Segment, source_key: ?[]const u8) !void {
+        return d.writeLink(live, newLinkRec(target, if (prov_map.hasSecret(segments)) .secret else .plain, false), d.part, source_key);
     }
 
     /// Record that rollback put back, at `live`, a link to `target` mox had
-    /// planted, under the part its planting named. Drift until applied again.
-    pub fn recordRolledBackLink(d: *Draft, live: []const u8, target: []const u8, part: Hex) !void {
-        return d.writeLink(live, target, true, part, null, true);
+    /// planted, under the part its planting named, marked `mark`, keeping
+    /// `source_key`, the key the path's record named before. Drift until
+    /// applied again.
+    pub fn recordRolledBackLink(d: *Draft, live: []const u8, target: []const u8, part: Hex, mark: applied.LinkMark, source_key: ?[]const u8) !void {
+        return d.writeLink(live, newLinkRec(target, mark, true), part, source_key);
     }
 
-    fn writeLink(d: *Draft, live: []const u8, target: []const u8, rolled_back: bool, part: Hex, source_key: ?[]const u8, keep_key: bool) !void {
+    /// Mark the link record at `live` by `target`, a target that composes
+    /// now with a secret when `secret`, when it matches the record, keeping
+    /// all else the record holds; a record it does not match keeps its mark.
+    pub fn remarkLink(d: *Draft, live: []const u8, target: []const u8, secret: bool) !void {
+        var e = d.entry(live) orelse return;
+        const rec = generation.linkRecordOf(e) orelse return;
+        if (!rec.matches(target)) return;
+        e.link = newLinkRec(target, if (secret) .secret else .plain, rec.rolled_back);
+        try d.setPath(live, e);
+    }
+
+    /// Record `rec` at `live`, the link standing there; by the residue rule
+    /// the link residue of every path that names the same link, and keeps
+    /// that link's hash, goes too.
+    fn writeLink(d: *Draft, live: []const u8, rec: generation.LinkRec, part: Hex, source_key: ?[]const u8) !void {
         if (std.mem.indexOfScalar(u8, live, '\n') != null) return error.NewlineInLivePath;
         try d.keepProvenance(live, d.fileRecord(live));
         try d.setPath(live, .{
             .part = part,
-            .source_key = if (keep_key) (if (d.entry(live)) |e| e.source_key else null) else source_key,
+            .source_key = source_key,
             .kind = .link,
-            .link = .{ .target = target, .rolled_back = rolled_back },
+            .link = rec,
         });
+        if (!d.linkStands(live)) return;
+        const id = identity.of(d.io, live, .no_follow) orelse return;
+        for (try d.arena.dupe([]const u8, d.gen.link_residue.keys())) |k| {
+            if (!std.mem.eql(u8, &d.gen.link_residue.get(k).?.sha256, &rec.sha256)) continue;
+            const kid = identity.of(d.io, k, .no_follow) orelse continue;
+            if (std.meta.eql(kid, id)) try d.clearLinkResidue(k);
+        }
     }
 
     /// Drop the record of `live`; its provenance moves to residue.
     pub fn forget(d: *Draft, live: []const u8) !void {
+        return d.forgetAt(live, live);
+    }
+
+    /// `forget` for `live`, a path that is the same file as `twin` (a
+    /// case-only rename on a case-insensitive volume, or a hard link): a link
+    /// record's residue goes to `twin`, where the link stands.
+    pub fn forgetSameFile(d: *Draft, live: []const u8, twin: []const u8) !void {
+        return d.forgetAt(live, twin);
+    }
+
+    fn forgetAt(d: *Draft, live: []const u8, twin: []const u8) !void {
         if (d.entry(live) == null) return;
         try d.keepProvenance(live, d.fileRecord(live));
-        try d.deletePath(live);
+        try d.dropRecord(live, twin);
     }
 
     pub fn forgetSymlink(d: *Draft, live: []const u8) !void {
@@ -555,7 +839,9 @@ pub const Draft = struct {
 
     /// Stop managing `live`, whose live file stays: every record goes, and
     /// its provenance too unless it names a secret line, which stays as
-    /// residue, since the file may still hold what mox wrote.
+    /// residue, since the file may still hold what mox wrote. A link record
+    /// that does not vouch for the link standing there leaves a link residue
+    /// (`dropRecord`), since the link may still be the one mox planted.
     pub fn release(d: *Draft, live: []const u8) !void {
         const keep = try d.provenanceNamesSecret(live);
         try d.forget(live);
@@ -655,6 +941,7 @@ pub const Draft = struct {
         }
         try d.log(.displaced, key, try generation.flatDisplacedValue(d.arena, entry_in), true);
         try d.gen.displaced.put(d.arena, key, entry_in);
+        try d.indexSnapshot(entry_in);
         d.fresh_key = key;
     }
 
@@ -763,22 +1050,35 @@ pub const Draft = struct {
         try d.setDisplaced(key, .{ .type = .file, .blob = h, .mode = mode });
     }
 
-    /// Keep the symlink at `live`, a link to `target`.
-    pub fn saveSymlink(d: *Draft, home: []const u8, live: []const u8, target: []const u8) !void {
-        const key = try d.displacedKey(home, live);
-        try d.setDisplaced(key, .{ .type = .link, .target = target });
+    /// How a copy of the symlink at `live`, a link to `target`, is kept:
+    /// with its target when vouched for as one no secret built
+    /// (`linkNotKept`), else by its hash alone.
+    fn linkCopyOf(d: *Draft, live: []const u8, target: []const u8) !LinkCopy {
+        return .{ .target = target, .not_kept = try d.linkNotKept(live) };
     }
 
-    /// Note that the link the save just before kept for `live` is one mox
-    /// planted, at `target`; nothing when that save kept an earlier entry.
-    pub fn notePlanted(d: *Draft, home: []const u8, live: []const u8, target: []const u8, part: Hex) !void {
+    /// Keep the symlink at `live`, a link to `target`, before the run
+    /// replaces or removes it, as `linkCopyOf` keeps it, noting what it
+    /// leaves out, and that it is the link mox planted when its link record
+    /// matches it.
+    pub fn keepLink(d: *Draft, home: []const u8, live: []const u8, target: []const u8) !void {
+        const copy = try d.linkCopyOf(live, target);
         const key = try d.displacedKey(home, live);
-        const fresh = d.fresh_key orelse return;
-        if (!std.mem.eql(u8, fresh, key)) return;
-        var e = d.gen.displaced.get(key) orelse return;
-        e.planted = .{ .live = live, .target = target, .part = part };
-        try d.log(.displaced, key, try generation.flatDisplacedValue(d.arena, e), true);
-        try d.gen.displaced.put(d.arena, key, e);
+        var e = linkEntry(copy, null);
+        if (d.readSymlinkRecord(live)) |rec| if (rec.matches(copy.target)) {
+            e.planted = .{ .live = live, .part = rec.part, .sha256 = e.sha256, .target = e.target };
+        };
+        try d.setDisplaced(key, e);
+        if (d.fresh_key != null) try d.noteLinkDropped(live, copy);
+    }
+
+    fn noteLinkDropped(d: *Draft, live: []const u8, copy: LinkCopy) !void {
+        const why = copy.not_kept orelse return;
+        for (d.dropped.items) |*y| if (std.mem.eql(u8, y.live, live)) {
+            y.* = .{ .live = y.live, .lines = 0, .slots = 0, .link = why };
+            return;
+        };
+        try d.dropped.append(d.arena, .{ .live = try d.arena.dupe(u8, live), .lines = 0, .slots = 0, .link = why });
     }
 
     /// Keep a captured directory tree: its root `dir_live`, and every member
@@ -800,7 +1100,9 @@ pub const Draft = struct {
         }
         for (captured.symlinks) |c| {
             const key = try d.displacedKey(home, c.live);
-            try d.setDisplaced(key, .{ .type = .link, .target = c.target, .root = root });
+            const copy = try d.linkCopyOf(c.live, c.target);
+            try d.setDisplaced(key, linkEntry(copy, root));
+            if (d.fresh_key != null) try d.noteLinkDropped(c.live, copy);
         }
     }
 
@@ -842,23 +1144,22 @@ pub const Draft = struct {
     }
 
     /// Every file in quarantine, oldest name first, with what a quarantined
-    /// journal displaced.
+    /// journal, this version's or an earlier one's, displaced.
     pub fn quarantined(d: *const Draft) ![]const Quarantined {
         var out: std.ArrayList(Quarantined) = .empty;
         for (try @import("../source/dirent.zig").sortedPath(d.arena, d.io, d.store.quarantine, .{ .iterate = true })) |e| {
             const path = try std.fs.path.join(d.arena, &.{ d.store.quarantine, e.name });
             var entries: std.ArrayList(QuarantinedEntry) = .empty;
-            if (std.mem.endsWith(u8, e.name, ".jsonl")) parsed: {
+            if (journal.named(e.name) != null) parsed: {
                 const bytes = Io.Dir.cwd().readFileAlloc(d.io, path, d.arena, .limited(256 * 1024 * 1024)) catch break :parsed;
                 const j = (try journal.parse(d.arena, bytes)) orelse break :parsed;
                 for (j.ops) |op| {
                     if (op.map != .displaced) continue;
                     const v = op.value orelse continue;
                     const x = generation.parseFlatDisplaced(d.arena, v) catch continue;
-                    try entries.append(d.arena, .{ .key = op.key, .type = x.type, .where = switch (x.type) {
+                    try entries.append(d.arena, .{ .key = op.key, .type = x.type, .entry = x, .where = switch (x.type) {
                         .file => if (x.not_kept != null) "not kept: every line may hold a secret mox wrote" else try blob.pathOf(d.arena, d.store.blobs, x.blob orelse continue),
-                        .link => x.target orelse "",
-                        .dir => "",
+                        .link, .dir => "",
                     } });
                 }
             }
@@ -888,7 +1189,7 @@ pub const Draft = struct {
         const inv = try retention.inventory(d.arena, d.io, d.store);
         var out: std.ArrayList(retention.Listed) = .empty;
         for (inv.gens) |l| if (l.gen.displaced.count() > 0) try out.append(d.arena, l);
-        for (d.unwritten) |g| if (g.displaced.count() > 0) try out.append(d.arena, .{ .id = g.id, .gen = g });
+        for (d.unwritten) |u| if (u.gen.displaced.count() > 0) try out.append(d.arena, .{ .id = u.gen.id, .gen = u.gen });
         std.mem.sort(retention.Listed, out.items, {}, struct {
             fn lt(_: void, a: retention.Listed, b: retention.Listed) bool {
                 return id_mod.older({}, a.id, b.id);
@@ -897,9 +1198,16 @@ pub const Draft = struct {
         return out.items;
     }
 
+    /// Where generation `gen_id` keeps what it displaced: the generation, or
+    /// for one recovery folded in memory only, the journal it folded.
+    pub fn keptIn(d: *const Draft, gen_id: []const u8) KeptIn {
+        for (d.unwritten) |u| if (std.mem.eql(u8, u.gen.id, gen_id)) return .{ .journal = u.journal };
+        return .{ .generation = gen_id };
+    }
+
     /// Generation `gen_id`, when it displaced something.
     pub fn displacedOf(d: *const Draft, gen_id: []const u8) !?Generation {
-        for (d.unwritten) |g| if (std.mem.eql(u8, g.id, gen_id)) return if (g.displaced.count() > 0) g else null;
+        for (d.unwritten) |u| if (std.mem.eql(u8, u.gen.id, gen_id)) return if (u.gen.displaced.count() > 0) u.gen else null;
         const g = (try @import("recovery.zig").readGeneration(d.arena, d.io, d.store, gen_id, null)) orelse return null;
         return if (g.displaced.count() > 0) g else null;
     }
@@ -919,12 +1227,14 @@ pub const Copy = union(enum) {
 };
 
 /// What a copy of `live` left out: `lines` lines, and the values in
-/// `slots` secret slots, and whether rollback can fill its slots.
+/// `slots` secret slots, and whether rollback can fill its slots; for a
+/// link, why it kept no target.
 pub const Dropped = struct {
     live: []const u8,
     lines: usize,
     slots: usize,
     fill: Fill = .yes,
+    link: ?generation.LinkReason = null,
 
     pub const Fill = enum {
         /// From what the run leaves at the path.
@@ -955,10 +1265,92 @@ pub const Next = union(enum) {
 
 pub const MissingCanonical = struct { key: []const u8, missing: applied.CanonicalMissing };
 
-/// A file in quarantine, and for a journal what it displaced: a file's
-/// blob path, a link's target.
+/// A copy of a symlink to `target`: kept with its target, or by its hash
+/// alone for the reason `not_kept` gives.
+const LinkCopy = struct { target: []const u8, not_kept: ?generation.LinkReason };
+
+/// The displaced entry that keeps `copy`, in the tree `root` when set.
+fn linkEntry(copy: LinkCopy, root: ?[]const u8) generation.Displaced {
+    return .{
+        .type = .link,
+        .sha256 = applied.linkHash(copy.target),
+        .target = if (copy.not_kept == null) copy.target else null,
+        .not_kept = if (copy.not_kept) |r| r.why else null,
+        .not_kept_at = if (copy.not_kept) |r| r.at else null,
+        .root = root,
+    };
+}
+
+fn newLinkRec(target: []const u8, mark: applied.LinkMark, rolled_back: bool) generation.LinkRec {
+    return .{
+        .sha256 = applied.linkHash(target),
+        .target = if (mark == .plain) target else null,
+        .secret = mark == .secret,
+        .rolled_back = rolled_back,
+    };
+}
+
+/// The link residue the record `e` leaves where its link still stands:
+/// none unless it is a link record that does not vouch for its link.
+fn residueOf(e: PathEntry) ?generation.LinkResidue {
+    const r = generation.linkRecordOf(e) orelse return null;
+    return switch (r.mark()) {
+        .plain => null,
+        .secret => .{ .sha256 = r.sha256, .secret = true },
+        .unmarked => .{ .sha256 = r.sha256 },
+    };
+}
+
+/// What `notePlanting` replaced at a path: its link record and link
+/// residue.
+pub const Planting = struct { record: ?PathEntry, residue: ?generation.LinkResidue };
+
+/// The recorded paths, and those holding residue, by identity.
+const RecordIndex = std.AutoHashMapUnmanaged(identity.Identity, std.ArrayList([]const u8));
+
+/// Each path whose link record or link residue is marked secret, and each
+/// snapshot keeping a link with no target for a secret, by the hash of the
+/// link's target.
+const NotVouching = std.AutoHashMapUnmanaged(Hex, std.ArrayList(struct { key: []const u8, kind: NotVouchingKind }));
+const NotVouchingKind = enum { record, residue, snapshot };
+
+/// The stronger of two refusals to vouch, by `NotKept`'s order; `a` when
+/// they are as strong.
+fn worse(a: ?generation.LinkReason, b: ?generation.LinkReason) ?generation.LinkReason {
+    const x = a orelse return b;
+    const y = b orelse return a;
+    return if (@backingInt(y.why) < @backingInt(x.why)) y else x;
+}
+
+fn reasonOf(why: ?generation.NotKept, at: ?[]const u8) ?generation.LinkReason {
+    return .{ .why = why orelse return null, .at = at };
+}
+
+fn notKeptOf(mark: applied.LinkMark) ?generation.NotKept {
+    return switch (mark) {
+        .plain => null,
+        .secret => .secret,
+        .unmarked => .unmarked,
+    };
+}
+
+/// Where a generation keeps what it displaced, as mox names it.
+pub const KeptIn = union(enum) {
+    generation: []const u8,
+    journal: []const u8,
+
+    pub fn format(k: KeptIn, w: *Io.Writer) Io.Writer.Error!void {
+        switch (k) {
+            .generation => |id| try w.print("generation {s}", .{id}),
+            .journal => |p| try w.print("journal {s}", .{p}),
+        }
+    }
+};
+
+/// A file in quarantine, and for a journal what it displaced: each entry,
+/// and a file's blob path.
 pub const Quarantined = struct { path: []const u8, displaced: []const QuarantinedEntry };
-pub const QuarantinedEntry = struct { key: []const u8, type: generation.EntryType, where: []const u8 };
+pub const QuarantinedEntry = struct { key: []const u8, type: generation.EntryType, entry: generation.Displaced, where: []const u8 };
 
 /// A writable draft over an empty store at `state_dir`, for unit tests.
 pub fn testDraft(arena: std.mem.Allocator, io: Io, state_dir: []const u8) !*Draft {
@@ -1024,7 +1416,7 @@ test "draft: a kind change in every direction leaves one kind, and forgetting an
         switch (k) {
             .file => try d.record(P, "x\n", "src/p"),
             .owned => try d.recordOwned(P, ownedRecord("{}"), "src/p"),
-            .link => try d.recordSymlink(P, "/t", "src/p"),
+            .link => try d.recordLink(P, "/t", &.{}, "src/p"),
         }
         const e = d.entry(P).?;
         try testing.expectEqual(k, e.kind);
@@ -1066,7 +1458,7 @@ test "draft: provenance outlives its record in residue, and forgetting provenanc
             .forget => try d.forget(P),
             .whole => try d.forgetWholeFile(P),
             .owned => try d.recordOwned(P, ownedRecord("{}"), null),
-            .link => try d.recordSymlink(P, "/t", null),
+            .link => try d.recordLink(P, "/t", &.{}, null),
         }
         try testing.expectEqual(prov, d.gen.residue.get(P).?);
         try testing.expectEqual(prov, d.provenanceBlob(P).?);
@@ -1096,7 +1488,7 @@ test "draft: a provenance rebuild updates a file record in place, and leaves a r
     try d.rebuildFile("/h/f", "x\n", &.{}, true);
     try testing.expect(d.entry("/h/f").?.file.?.cache_blob == null);
 
-    try d.recordSymlink("/h/l", "/t", null);
+    try d.recordLink("/h/l", "/t", &.{}, null);
     try d.rebuildFile("/h/l", "x\n", &.{}, false);
     const e = d.entry("/h/l").?;
     try testing.expect(e.kind == .link and e.file == null);
@@ -1117,13 +1509,227 @@ test "draft: a record write with a composed file sets source_key, and a rolled-b
     try testing.expectEqualStrings("src/o", d.entry("/h/o").?.source_key.?);
     try d.setProduced("/h/g", &.{"/h/g/a"}, "src/g");
     try testing.expectEqualStrings("src/g", d.generator("/h/g").?.source_key.?);
-    try d.recordSymlink("/h/l", "/t", "src/l");
+    try d.recordLink("/h/l", "/t", &.{}, "src/l");
     const other = applied.contentHashHex("other part");
-    try d.recordRolledBackLink("/h/l", "/t", other);
+    try d.recordRolledBackLink("/h/l", "/t", other, .plain, d.entry("/h/l").?.source_key);
     const e = d.entry("/h/l").?;
     try testing.expectEqualStrings("src/l", e.source_key.?);
     try testing.expect(e.link.?.rolled_back and std.mem.eql(u8, &e.part, &other));
     try testing.expect(d.readSymlink("/h/l") == null);
+}
+
+const secret_seg = [_]prov_map.Segment{.{ .out_start = 0, .out_len = 1, .origin = .secret }};
+
+test "draft: a link record keeps its target only when no secret built it, and is compared by hash" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const d = try testStore(a, io, &tmp);
+    try d.recordLink("/h/p", "/plain", &.{}, null);
+    try d.recordLink("/h/s", "/SECRET-1", &secret_seg, null);
+    const p = d.readSymlink("/h/p").?;
+    try testing.expect(p.mark() == .plain and p.matches("/plain") and !p.matches("/other"));
+    try testing.expectEqualStrings("/plain", p.target.?);
+    const sr = d.readSymlink("/h/s").?;
+    try testing.expect(sr.mark() == .secret and sr.target == null and sr.matches("/SECRET-1"));
+    try testing.expect((try d.linkNotKept("/h/p")) == null);
+    try testing.expect((try d.linkNotKept("/h/s")).?.why == .secret);
+    try testing.expect((try d.linkNotKept("/h/none")) == null);
+    var g = d.gen;
+    g.id = "20260101T000000Z";
+    try testing.expect(std.mem.indexOf(u8, try generation.serialize(a, g), "SECRET") == null);
+}
+
+test "draft: re-marking takes the composition's mark only for a record it matches, keeping rolled_back" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const d = try testStore(a, io, &tmp);
+    const part = applied.contentHashHex("other part");
+    try d.setPath("/h/u", .{ .part = part, .source_key = "src/u", .kind = .link, .link = .{ .sha256 = applied.linkHash("/t"), .rolled_back = true } });
+    try d.remarkLink("/h/u", "/other", false);
+    try testing.expect(d.readSymlinkRecord("/h/u").?.mark() == .unmarked);
+    try testing.expect((try d.linkNotKept("/h/u")).?.why == .unmarked);
+    try testing.expect((try d.linkNotKeptAs("/h/u", "/t", false)) == null);
+    try testing.expect((try d.linkNotKeptAs("/h/u", "/t", true)).?.why == .secret);
+    try testing.expect((try d.linkNotKeptAs("/h/u", "/other", false)).?.why == .unmarked);
+    try d.remarkLink("/h/u", "/t", false);
+    const r = d.readSymlinkRecord("/h/u").?;
+    try testing.expect(r.mark() == .plain and r.rolled_back);
+    try testing.expectEqualSlices(u8, &part, &r.part);
+    try testing.expectEqualStrings("src/u", d.entry("/h/u").?.source_key.?);
+    try d.remarkLink("/h/u", "/t", true);
+    try testing.expect(d.readSymlinkRecord("/h/u").?.mark() == .secret);
+}
+
+test "draft: the hash rule follows a secret link record and residue as they change within a run" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const d = try testStore(a, io, &tmp);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.symLink(io, "/SECRET-T", "s", .{});
+    try tmp.dir.symLink(io, "/SECRET-T", "copy", .{});
+    const s = try std.fs.path.join(a, &.{ root, "s" });
+    const copy = try std.fs.path.join(a, &.{ root, "copy" });
+    try testing.expect((try d.linkNotKept(copy)) == null);
+    try d.recordLink(s, "/SECRET-T", &secret_seg, null);
+    try testing.expect((try d.linkNotKept(copy)).?.why == .secret_target);
+    try d.release(s);
+    try testing.expect(d.linkResidue(s).?.secret);
+    try testing.expect((try d.linkNotKept(copy)).?.why == .secret_target);
+    try d.recordLink(s, "/SECRET-T", &.{}, null);
+    try testing.expect((try d.linkNotKept(copy)) == null);
+}
+
+test "draft: fileRecordPaths names a path whose identity cannot be read only as itself" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const d = try testStore(a, io, &tmp);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "locked");
+    try tmp.dir.writeFile(io, .{ .sub_path = "locked/f", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "g", .data = "y" });
+    const f = try std.fs.path.join(a, &.{ root, "locked", "f" });
+    const g = try std.fs.path.join(a, &.{ root, "g" });
+    try d.record(f, "x", null);
+    try d.record(g, "y", null);
+    const locked = try std.fs.path.joinZ(a, &.{ root, "locked" });
+    _ = std.c.chmod(locked.ptr, 0o000);
+    defer _ = std.c.chmod(locked.ptr, 0o755);
+    for ([_][]const u8{ f, g }) |live| {
+        const paths = try d.fileRecordPaths(live, false);
+        try testing.expectEqual(@as(usize, 1), paths.len);
+        try testing.expectEqualStrings(live, paths[0]);
+    }
+}
+
+test "draft: the residue rule: a link record not vouching for its link becomes a link residue where the link stands, which only a link record, or another kind's record where no link stands, clears" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const d = try testStore(a, io, &tmp);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const at = struct {
+        fn f(a_: std.mem.Allocator, r: []const u8, name: []const u8) ![]const u8 {
+            return std.fs.path.join(a_, &.{ r, name });
+        }
+    }.f;
+    const p = try at(a, root, "p");
+    const s = try at(a, root, "s");
+    const u = try at(a, root, "u");
+    const gone = try at(a, root, "gone");
+    for ([_][]const u8{ "p", "s", "u" }) |n| try tmp.dir.symLink(io, "/t", n, .{});
+
+    // A plain record leaves nothing; a secret or unmarked one leaves a
+    // residue where its link stands, and none where it does not.
+    try d.recordLink(p, "/plain", &.{}, null);
+    try d.release(p);
+    try testing.expect(d.linkResidue(p) == null);
+    try d.recordLink(s, "/SECRET-1", &secret_seg, null);
+    try d.release(s);
+    try testing.expect(d.entry(s) == null);
+    try testing.expect(d.linkResidue(s).?.secret);
+    try testing.expect((try d.linkNotKept(s)).?.why == .secret);
+    try d.setPath(u, .{ .part = d.part, .kind = .link, .link = .{ .sha256 = applied.linkHash("/t") } });
+    try d.forget(u);
+    try testing.expect(!d.linkResidue(u).?.secret);
+    try testing.expect((try d.linkNotKept(u)).?.why == .unmarked_residue);
+    try d.recordLink(gone, "/SECRET-2", &secret_seg, null);
+    try d.release(gone);
+    try testing.expect(d.linkResidue(gone) == null);
+
+    // A record of another kind written through the link keeps the residue,
+    // and turns a link record it replaces into one.
+    try d.recordOwned(s, ownedRecord("{}"), null);
+    try testing.expect(d.linkResidue(s).?.secret);
+    try d.recordLink(p, "/SECRET-3", &secret_seg, null);
+    try d.recordOwned(p, ownedRecord("{}"), null);
+    try testing.expect(d.linkResidue(p).?.secret);
+    // One written where no link stands clears it, and so does a link
+    // record.
+    try tmp.dir.deleteFile(io, "s");
+    try d.record(s, "now a file\n", null);
+    try testing.expect(d.linkResidue(s) == null);
+    try d.recordLink(u, "/t", &.{}, null);
+    try testing.expect(d.linkResidue(u) == null);
+
+    // A record of the same file under another spelling leaves its residue
+    // where the link stands.
+    const twin = try at(a, root, "twin");
+    const q = try at(a, root, "q");
+    try tmp.dir.symLink(io, "/t", "q", .{});
+    try d.recordLink(twin, "/SECRET-4", &secret_seg, null);
+    try d.forgetSameFile(twin, q);
+    try testing.expect(d.linkResidue(twin) == null);
+    try testing.expect(d.linkResidue(q).?.secret);
+
+    try d.forgetEverything();
+    try testing.expect(d.gen.link_residue.count() == 0);
+}
+
+test "draft: a link copy keeps its target only when vouched for, by its link record and link residue alone, and notes what it leaves out" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const d = try testStore(a, io, &tmp);
+    const home = "/h";
+    // A file record, even one a secret was written into, does not judge a
+    // link.
+    try d.record("/h/f", "x\n", null);
+    try d.keepLink(home, "/h/f", "/user-made");
+    try testing.expectEqualStrings("/user-made", d.gen.displaced.get("f").?.target.?);
+    try d.recordLink("/h/s", "/SECRET-1", &secret_seg, null);
+    try d.keepLink(home, "/h/s", "/SECRET-1");
+    const s1 = d.gen.displaced.get("s").?;
+    try testing.expect(s1.target == null and s1.not_kept.? == .secret);
+    try testing.expectEqualSlices(u8, &applied.linkHash("/SECRET-1"), &s1.sha256.?);
+    try testing.expect(s1.planted.?.target == null);
+    try testing.expectEqualSlices(u8, &s1.sha256.?, &s1.planted.?.hash());
+    try d.recordLink("/h/r", "/SECRET-2", &secret_seg, null);
+    try d.keepLink(home, "/h/r", "/repointed");
+    try testing.expect(d.gen.displaced.get("r").?.not_kept.? == .secret);
+    try testing.expect(d.gen.displaced.get("r").?.planted == null);
+    try d.recordLink("/h/p", "/plain", &.{}, null);
+    try d.keepLink(home, "/h/p", "/plain");
+    try testing.expectEqualStrings("/plain", d.gen.displaced.get("p").?.planted.?.target.?);
+    try testing.expectEqual(@as(usize, 2), d.dropped.items.len);
+    try testing.expect(d.dropped.items[0].link.?.why == .secret);
+    try d.recordLink("/h/D/s", "/SECRET-3", &secret_seg, null);
+    try d.saveTree(home, "/h/D", .{
+        .dirs = &.{.{ .live = "/h/D", .mode = 0o755 }},
+        .files = &.{},
+        .symlinks = &.{ .{ .live = "/h/D/s", .target = "/SECRET-3" }, .{ .live = "/h/D/u", .target = "/user" } },
+    });
+    try testing.expect(d.gen.displaced.get("D/s").?.not_kept.? == .secret);
+    try testing.expectEqualStrings("D", d.gen.displaced.get("D/s").?.root.?);
+    try testing.expectEqualStrings("/user", d.gen.displaced.get("D/u").?.target.?);
+    try testing.expectEqual(@as(usize, 3), d.dropped.items.len);
+    var g = d.gen;
+    g.id = "20260101T000000Z";
+    try testing.expect(std.mem.indexOf(u8, try generation.serialize(a, g), "SECRET") == null);
 }
 
 test "draft: a tree saved inside a later tree save keeps every member it holds, written and folded alike" {
@@ -1176,9 +1782,9 @@ test "draft: the first save of a path in a run is the one kept; a later save kee
     try d.saveWithMode(home, "/h/f", "written by this run\n", 0o600);
     try testing.expectEqualSlices(u8, &first, &d.gen.displaced.get("f").?.blob.?);
     try testing.expectEqual(@as(u32, 0o644), d.gen.displaced.get("f").?.mode.?);
-    try d.saveSymlink(home, "/h/f", "/elsewhere");
+    try d.recordLink("/h/f", "/elsewhere", &.{}, null);
+    try d.keepLink(home, "/h/f", "/elsewhere");
     try testing.expect(d.gen.displaced.get("f").?.type == .file);
-    try d.notePlanted(home, "/h/f", "/elsewhere", applied.contentHashHex("part"));
     try testing.expect(d.gen.displaced.get("f").?.planted == null);
 }
 

@@ -5479,6 +5479,92 @@ test "commit: a re-pointed link's target holding a line of a value, or two value
     }
 }
 
+test "commit: keeping a re-pointed link mox planted from a secret is manual, by its record or what its release left, and prints no target" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |released| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        try writeSymlinkFixture(io, &tmp, "/nonexistent/<secret:env:MOX_TEST_TOKEN>/x\n");
+        const h = try setup(a, io, &tmp, .{ .extra_env = &.{.{ .name = "MOX_TEST_TOKEN", .value = "LNKCOMMIT-4d5e" }} });
+        try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+        if (released) {
+            try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "remove", try h.liveOf("mylink") })).rc);
+            try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"mylink\"]\nsymlink = true\n");
+        }
+        // The source no longer resolves the secret, and the user re-pointed
+        // the link.
+        try writeRepo(io, &tmp, "repo/src/mylink", "/tmp/mox-plain-target\n");
+        const live = try h.liveOf("mylink");
+        try Io.Dir.cwd().deleteFile(io, live);
+        try Io.Dir.cwd().symLink(io, "/tmp/mox-user-target", live, .{});
+
+        const manual = try tilde(a, "  manual: ~/mylink (symlink target changed, but mox planted it from a secret; keeping would put the value in the source -- edit the source directly)\n");
+        const Run = struct { argv: []const []const u8, input: ?[]const u8 = null };
+        const runs = [_]Run{
+            .{ .argv = &.{ "mox", "commit", "--dry-run" } },
+            .{ .argv = &.{ "mox", "commit", "--yes" } },
+            .{ .argv = &.{ "mox", "commit", "--color=never" }, .input = "y\n" },
+        };
+        for (runs) |run| {
+            const r = try h.runWithInput(run.argv, run.input);
+            try std.testing.expectEqual(@as(u8, 1), r.rc);
+            try std.testing.expect(std.mem.indexOf(u8, r.out, manual) != null);
+            try std.testing.expect(std.mem.indexOf(u8, r.out, "/tmp/mox-user-target") == null);
+            try std.testing.expectEqualStrings("/tmp/mox-plain-target\n", try read(io, a, try h.srcOf("mylink")));
+        }
+    }
+}
+
+test "commit: keeping a re-pointed link an earlier mox recorded is manual, rolled back or not, unless what composes now is that link" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    const Case = struct { rolled_back: bool, source: []const u8, manual: bool };
+    const cases = [_]Case{
+        .{ .rolled_back = false, .source = "/tmp/mox-plain-target\n", .manual = true },
+        .{ .rolled_back = true, .source = "/tmp/mox-plain-target\n", .manual = true },
+        .{ .rolled_back = false, .source = "/tmp/mox-old-target\n", .manual = false },
+    };
+    for (cases) |c| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        try writeSymlinkFixture(io, &tmp, c.source);
+        const h = try setup(a, io, &tmp, .{});
+        const live = try h.liveOf("mylink");
+        try testutil.earlierState(h, "20260101T000000Z", try testutil.earlierLink(h, live, "mylink", "/tmp/mox-old-target", c.rolled_back), "");
+        try Io.Dir.cwd().symLink(io, "/tmp/mox-user-target", live, .{});
+
+        if (!c.manual) {
+            const r = try h.run(&.{ "mox", "commit", "--yes" });
+            try std.testing.expectEqual(@as(u8, 0), r.rc);
+            try std.testing.expectEqualStrings("/tmp/mox-user-target\n", try read(io, a, try h.srcOf("mylink")));
+            continue;
+        }
+        const manual = try tilde(a, "  manual: ~/mylink (symlink target changed, but an earlier mox recorded it without saying whether a secret built it -- edit the source directly)\n");
+        const Run = struct { argv: []const []const u8, input: ?[]const u8 = null };
+        const runs = [_]Run{
+            .{ .argv = &.{ "mox", "commit", "--dry-run" } },
+            .{ .argv = &.{ "mox", "commit", "--yes" } },
+            .{ .argv = &.{ "mox", "commit", "--color=never" }, .input = "y\n" },
+        };
+        for (runs) |run| {
+            const r = try h.runWithInput(run.argv, run.input);
+            try std.testing.expectEqual(@as(u8, 1), r.rc);
+            try std.testing.expect(std.mem.indexOf(u8, r.out, manual) != null);
+            try std.testing.expect(std.mem.indexOf(u8, r.out, "/tmp/mox-user-target") == null);
+            try std.testing.expectEqualStrings(c.source, try read(io, a, try h.srcOf("mylink")));
+        }
+    }
+}
+
 fn expectSymlinkTargetContains(io: Io, a: std.mem.Allocator, path: []const u8, needle: []const u8) !void {
     const target = try linkTarget(io, a, path);
     try std.testing.expect(std.mem.indexOf(u8, target, needle) != null);

@@ -73,9 +73,12 @@ extension -- add the `keep-empty` directive in the file's own comment marker
 (`# mox: keep-empty` in a `.sh`, `-- mox: keep-empty` in a `.lua`).
 
 When a file that mox previously wrote starts composing to nothing, `mox apply`
-removes the stale live copy (snapshot-first, so `mox rollback` recovers it). A
-live copy edited since mox wrote it is not deleted silently: it is reported as
-drift and kept until `mox apply --overwrite <path>`.
+removes the stale live copy (snapshot-first, so `mox rollback` recovers it,
+except a link whose target the snapshot does not keep: one mox planted from a
+resolved secret, or one an earlier mox recorded that no apply has recorded
+again; see `mox snapshot` in commands.md). A live copy edited since mox wrote
+it is not deleted silently:
+it is reported as drift and kept until `mox apply --overwrite <path>`.
 
 ## Region directives
 
@@ -339,7 +342,10 @@ It is a plain lookup - no arithmetic, no transforms, no regex:
   echoes the value; an empty `<secret:>` is rejected up front. A resolved
   secret never reaches disk or the terminal: its value is kept out of the
   content mox keeps of what it applied and of what it displaced, and `mox
-  diff` masks it on both sides. For a file it writes a secret into, apply
+  diff` masks it on both sides. A symlink whose target holds a resolved
+  secret is kept by the sha256 of its target alone, in its record and in
+  every snapshot of the link, so rollback cannot put it back (see `mox
+  snapshot` in commands.md). For a file it writes a secret into, apply
   records the file's outline: each line as written, a line holding a secret
   by the text around the secret. A snapshot of such a file keeps the lines
   mox wrote with each secret replaced by `<mox:redacted-secret>`, and no
@@ -349,16 +355,18 @@ It is a plain lookup - no arithmetic, no transforms, no regex:
   a live line of the file that pairs with no line of the outline, one you
   added or edited, as `<mox:redacted-line>` (see `mox diff` in
   commands.md). The file's record also keeps a sha256 of the whole file as
-  written, which lets someone holding the state and the rest of the file
-  test guesses of a short secret. Masking a secret you have since removed
-  relies on that file's stored provenance; when it is missing, diff does not
-  show that file's live content at all. A live file that resolves an `op://`
-  or `pass://` secret is applied at mode 0600 automatically (dedicated
-  secret managers hold only secrets, so this is never a false positive),
-  unless `.mox/attributes.toml` sets an explicit mode. The ambiguous schemes
-  (`env:`, `file://`, `cmd:` -- the last often a non-secret value like a
-  computed theme name) are left at their composed mode; mark one `mode =
-  "0600"` in `.mox/attributes.toml` when it is sensitive.
+  written, and a link's record, snapshots, planted note and the note mox keeps
+  of a link it cannot vouch for a sha256 of its target, whose other bytes are
+  in its source, which lets someone holding the state and the rest of the file
+  or the source test guesses of a short secret. Masking a secret you have since
+  removed relies on that file's stored provenance; when it is missing, diff
+  does not show that file's live content at all. A live file that resolves an
+  `op://` or `pass://` secret is applied at mode 0600 automatically (dedicated
+  secret managers hold only secrets, so this is never a false positive), unless
+  `.mox/attributes.toml` sets an explicit mode. The ambiguous schemes (`env:`,
+  `file://`, `cmd:` -- the last often a non-secret value like a computed theme
+  name) are left at their composed mode; mark one `mode = "0600"` in
+  `.mox/attributes.toml` when it is sensitive.
 
 Captures must not be adjacent (`<a><b>`) and a name must not repeat within one
 template; both are compose-time errors. A malformed `data.` capture (`<data.x>`
@@ -824,8 +832,10 @@ a `disown` path you add simply stops being compared.
 When a target changes kind -- partial to symlink, whole file to symlink,
 and back -- apply drops the records of the old kind. A target that was a
 symlink mox planted and is now a file has that link replaced by a regular
-file first, so the file the old link pointed at is never written; a link
-the user made at a partially owned target is patched through. A target
+file first, so the file the old link pointed at is never written, the
+link kept, snapshot first, with its target only when mox can vouch that no
+secret built it (see `mox snapshot` in commands.md); a link the user made
+at a partially owned target is patched through. A target
 that was a whole file mox wrote and is now a symlink has that file
 replaced by the link, snapshot first, while it still holds exactly what
 mox wrote; as with any removal, the snapshot of a file mox wrote a secret
@@ -968,10 +978,11 @@ leave a `.moxignore`-matched file alone, and `status` and `diff` judge every
 such file exactly as the sweep would.
 
 - An unedited whole file or symlink is removed, snapshot-first, so `mox
-  rollback` recovers it; an edited one is drift, kept until it is named:
-  `mox apply --overwrite <path>` removes it, snapshot-first, and `mox commit
-  <path>` keeps the edit by forgetting the path on this machine. An unscoped
-  `--overwrite` never removes it. One already gone is forgotten.
+  rollback` recovers it (a link whose target the snapshot does not keep
+  aside, as under Empty output); an edited one is drift, kept until it is
+  named: `mox apply --overwrite <path>` removes it, snapshot-first, and `mox
+  commit <path>` keeps the edit by forgetting the path on this machine. An
+  unscoped `--overwrite` never removes it. One already gone is forgotten.
 - A partially owned file is never removed, since the rest of it is the
   program's: it is reported once as no longer managed, left in place, and
   its records forgotten.

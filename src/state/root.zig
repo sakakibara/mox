@@ -113,6 +113,11 @@ pub fn open(arena: std.mem.Allocator, io: Io, opts: Options) !Opened {
     const d = try arena.create(Draft);
     var gen: generation.Generation = if (loaded.gen) |g| try g.clone(arena) else .{ .id = "", .kind = opts.run_kind, .run_kind = opts.run_kind };
     gen.displaced = .empty;
+    // Kept in the generation this run commits, if it commits one.
+    if (gen.read_as < generation.version) {
+        try recovery.seedReleasedLinks(arena, io, store, &gen);
+        gen.read_as = generation.version;
+    }
     d.* = .{
         .arena = arena,
         .io = io,

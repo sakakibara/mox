@@ -32,11 +32,9 @@ pub const Candidate = struct {
     kind: Kind,
     /// The content hash a whole-file record holds.
     hash: [applied.hash_hex_len]u8 = undefined,
-    /// The target a symlink record holds.
-    target: []const u8 = "",
-    /// A symlink record of a link rollback put back: drift, never removed
-    /// without `--overwrite`.
-    rolled_back: bool = false,
+    /// The symlink record; one of a link rollback put back is drift, never
+    /// removed without `--overwrite`.
+    link: applied.SymlinkRecord = undefined,
 };
 
 /// Every stale record of this run's part under `home`, one per live path,
@@ -50,7 +48,7 @@ pub fn find(arena: std.mem.Allocator, st: *const state.Draft, home: []const u8, 
         if (!parent_link.underHome(live, home) or keep.contains(live)) continue;
         try out.append(arena, switch (e.kind) {
             .owned => .{ .live_path = live, .kind = .owned },
-            .link => .{ .live_path = live, .kind = .symlink, .target = e.link.?.target, .rolled_back = e.link.?.rolled_back },
+            .link => .{ .live_path = live, .kind = .symlink, .link = state.generation.linkRecordOf(e).? },
             .file => .{ .live_path = live, .kind = .whole, .hash = e.file.?.sha256 },
         });
     }
@@ -146,14 +144,15 @@ pub fn managedLinks(arena: std.mem.Allocator, files: []const tree_mod.ManagedFil
 
 /// The identities of kept paths: device and inode, so two files on
 /// different devices that share an inode number are never one file.
-pub const Kept = std.AutoHashMap(identity.Identity, void);
+/// Kept paths by their identity.
+pub const Kept = std.AutoHashMap(identity.Identity, []const u8);
 
-/// True when `path` is the same file as one `kept` holds: a case-only
-/// rename on a case-insensitive filesystem, or a hardlink. Both sweeps then
-/// forget the record and remove nothing.
-pub fn sameFile(io: Io, path: []const u8, kept: *const Kept) bool {
-    const id = identity.of(io, path, .no_follow) orelse return false;
-    return kept.contains(id);
+/// The kept path `path` is the same file as: a case-only rename on a
+/// case-insensitive filesystem, or a hardlink; null when none. Both sweeps
+/// then forget the record and remove nothing.
+pub fn sameFile(io: Io, path: []const u8, kept: *const Kept) ?[]const u8 {
+    const id = identity.of(io, path, .no_follow) orelse return null;
+    return kept.get(id);
 }
 
 /// The identity of every path in `paths` that exists, read without
@@ -162,7 +161,7 @@ pub fn inodesOf(arena: std.mem.Allocator, io: Io, paths: []const []const u8) !Ke
     var out = Kept.init(arena);
     for (paths) |p| {
         const id = identity.of(io, p, .no_follow) orelse continue;
-        try out.put(id, {});
+        try out.put(id, p);
     }
     return out;
 }
@@ -180,7 +179,7 @@ test "find: only this part's records under this HOME whose path nothing keeps" {
 
     try st.record("/h/kept", "x", null);
     try st.record("/h/gone", "x", null);
-    try st.recordSymlink("/h/link", "/t", null);
+    try st.recordLink("/h/link", "/t", &.{}, null);
     // Another part's record is never stale.
     try st.setPath("/h/other", .{ .part = applied.contentHashHex("other"), .kind = .file, .file = .{ .sha256 = applied.contentHashHex("x") } });
 
@@ -192,5 +191,5 @@ test "find: only this part's records under this HOME whose path nothing keeps" {
     try testing.expectEqualStrings("/h/gone", got[0].live_path);
     try testing.expectEqual(Kind.whole, got[0].kind);
     try testing.expectEqualStrings("/h/link", got[1].live_path);
-    try testing.expectEqualStrings("/t", got[1].target);
+    try testing.expect(got[1].link.matches("/t"));
 }

@@ -555,26 +555,30 @@ fn applyPass(
             if (file.is_symlink) {
                 const link = try mox.provenance.map.linkTarget(ctx.alloc, bytes, prov.items);
                 const target = link.target;
+                const secret_target = mox.provenance.map.hasSecret(link.segments);
                 // Every value resolved so far, the link's own among them.
                 const shown_target = try mox.provenance.shapes.linkShown(ctx.alloc, target, link.segments, try secret_cache.values(ctx.alloc));
+                // A record the composition matches takes its mark before any
+                // rule below reads it.
+                if (!dry_run) try st.remarkLink(file.live_path, target, secret_target);
 
                 // Inspect the live path WITHOUT following the link, so an
                 // existing regular file / dir / different symlink is protected
                 // by the same drift + snapshot guard regular files get.
                 const site = mox.apply.applied.inspectSymSite(ctx.io, ctx.alloc, file.live_path);
-                const recorded_target = st.readSymlink(file.live_path);
+                const recorded = st.readSymlink(file.live_path);
                 const written = try mox.apply.removable.writtenFile(ctx.alloc, ctx.io, st, context.paths.home, file.live_path);
-                const disposition = mox.apply.drift.symlinkDisposition(site, recorded_target, target, written != null);
+                const disposition = mox.apply.drift.symlinkDisposition(site, recorded, target, written != null);
 
                 if (disposition == .unchanged) {
                     counts.unchanged += 1;
-                    if (!dry_run) try st.recordSymlink(file.live_path, target, file.source_base_path);
+                    if (!dry_run) try st.recordLink(file.live_path, target, link.segments, file.source_base_path);
                     try ctx.out.print("  unchanged {s} -> {s}\n", .{ shown, shown_target });
                     continue;
                 }
                 if (disposition == .drift and !force) {
                     counts.drift += 1;
-                    if (mox.apply.drift.symlink(file.live_path, site, recorded_target, target, written != null)) |u| try units.append(ctx.alloc, u);
+                    if (mox.apply.drift.symlink(file.live_path, site, recorded, target, written != null)) |u| try units.append(ctx.alloc, u);
                     continue;
                 }
                 if (dry_run) {
@@ -582,10 +586,16 @@ fn applyPass(
                     if (written != null) {
                         try ctx.out.print("  would replace the file mox wrote at {s} with a symlink -> {s}\n", .{ shown, shown_target });
                     } else try ctx.out.print("  would symlink {s} -> {s}\n", .{ shown, shown_target });
-                    if (site == .other) {
-                        const live = written orelse snapshotContentForSite(ctx.io, ctx.alloc, file.live_path, site);
-                        if (try st.droppedOf(file.live_path, try st.copyOf(file.live_path, live), .link)) |x|
-                            try state_cli.printDropped(ctx.out, display.of(file.live_path, context.paths.home), x, true);
+                    switch (site) {
+                        .other => {
+                            const live = written orelse snapshotContentForSite(ctx.io, ctx.alloc, file.live_path, site);
+                            if (try st.droppedOf(file.live_path, try st.copyOf(file.live_path, live), .link)) |x|
+                                try state_cli.printDropped(ctx.out, display.of(file.live_path, context.paths.home), x, context.paths.home, true);
+                        },
+                        .symlink => try noteLinkNotKept(ctx, file.live_path, try st.linkNotKeptAs(file.live_path, target, secret_target)),
+                        .directory => for (try mox.apply.snapshot.treeLinks(ctx.alloc, ctx.io, file.live_path)) |l|
+                            try noteLinkNotKept(ctx, l.live, try st.linkNotKept(l.live)),
+                        .absent => {},
                     }
                     continue;
                 }
@@ -599,12 +609,14 @@ fn applyPass(
                     if (std.fs.path.dirname(file.live_path)) |parent| {
                         std.Io.Dir.cwd().createDirPath(ctx.io, parent) catch {};
                     }
+                    const planting = if (secret_target) try st.notePlanting(file.live_path, .{ .sha256 = mox.apply.applied.linkHash(target), .secret = true }) else null;
                     std.Io.Dir.cwd().symLink(ctx.io, target, file.live_path, .{}) catch |e| {
+                        if (planting) |p| try st.unnotePlanting(file.live_path, p);
                         try ctx.err.print("mox apply: {s}: symlink failed: {s}\n", .{ shown, @errorName(e) });
                         counts.fail += 1;
                         continue;
                     };
-                    try st.recordSymlink(file.live_path, target, file.source_base_path);
+                    try st.recordLink(file.live_path, target, link.segments, file.source_base_path);
                     counts.ok += 1;
                     try ctx.out.print("  symlinked {s} -> {s} (directory backed up)\n", .{ shown, shown_target });
                     continue;
@@ -626,12 +638,14 @@ fn applyPass(
                 if (std.fs.path.dirname(file.live_path)) |parent| {
                     std.Io.Dir.cwd().createDirPath(ctx.io, parent) catch {};
                 }
+                const planting = if (secret_target) try st.notePlanting(file.live_path, .{ .sha256 = mox.apply.applied.linkHash(target), .secret = true }) else null;
                 std.Io.Dir.cwd().symLink(ctx.io, target, file.live_path, .{}) catch |e| {
+                    if (planting) |p| try st.unnotePlanting(file.live_path, p);
                     try ctx.err.print("mox apply: {s}: symlink failed: {s}\n", .{ shown, @errorName(e) });
                     counts.fail += 1;
                     continue;
                 };
-                try st.recordSymlink(file.live_path, target, file.source_base_path);
+                try st.recordLink(file.live_path, target, link.segments, file.source_base_path);
                 counts.ok += 1;
                 if (written != null) {
                     try ctx.out.print("  replaced the file mox wrote at {s} with a symlink -> {s}\n", .{ shown, shown_target });
@@ -2052,8 +2066,9 @@ fn omitLink(ctx: *app.Ctx, st: *State, live_path: []const u8, shown: []const u8,
             try units.append(ctx.alloc, mox.apply.drift.vanishedLink(live_path, if (d.found == .link) .repointed else .now_file));
             return true;
         },
+        // The link stays on disk: released, as a stale one is.
         .linked_parent => {
-            if (!dry_run) try st.forgetSymlink(live_path);
+            if (!dry_run) try st.release(live_path);
             counts.skip += 1;
             try ctx.out.print("  {s}: {s}\n", .{ shown, mox.apply.parent_link.reason });
             return true;
@@ -2067,6 +2082,7 @@ fn omitLink(ctx: *app.Ctx, st: *State, live_path: []const u8, shown: []const u8,
     if (dry_run) {
         counts.removed += 1;
         try ctx.out.print("  would remove {s} (composes to nothing)\n", .{shown});
+        if (found == .link) try noteLinkNotKept(ctx, live_path, try st.linkNotKept(live_path));
         return true;
     }
     const snap: mox.apply.live_remove.Snap, const expect: ?[]const u8 = switch (found) {
@@ -2242,6 +2258,14 @@ fn replaceLive(ctx: *app.Ctx, st: *State, live_path: []const u8, shown: []const 
     }
 }
 
+/// Say, for a dry run, that the snapshot of the link at `live_path` would
+/// keep no target of it, for the reason `why` gives; nothing when it would.
+fn noteLinkNotKept(ctx: *app.Ctx, live_path: []const u8, why: ?mox.state.generation.LinkReason) !void {
+    const reason = why orelse return;
+    const home = ctx.context.?.paths.home;
+    try state_cli.printDropped(ctx.out, display.of(live_path, home), .{ .live = live_path, .lines = 0, .slots = 0, .link = reason }, home, true);
+}
+
 /// Replace the symlink mox planted at `live_path` (its target is the one
 /// the symlink record holds) when the target is now a file: the link is
 /// judged like any removal, then snapshotted, unlinked and forgotten, so the
@@ -2265,6 +2289,7 @@ fn dropPlantedLink(ctx: *app.Ctx, st: *State, live_path: []const u8, dry_run: bo
         if (dry_run) {
             counts.ok += 1;
             try ctx.out.print("  would replace the symlink rollback put back at {s} with a file\n", .{shown});
+            try noteLinkNotKept(ctx, live_path, try st.linkNotKept(live_path));
             return false;
         }
         if (!try replaceLive(ctx, st, live_path, shown, .{ .link = target }, .{}, counts, snapshotted)) return false;
@@ -2278,6 +2303,7 @@ fn dropPlantedLink(ctx: *app.Ctx, st: *State, live_path: []const u8, dry_run: bo
             if (dry_run) {
                 counts.ok += 1;
                 try ctx.out.print("  would replace the symlink mox planted at {s} with a file\n", .{shown});
+                try noteLinkNotKept(ctx, live_path, try st.linkNotKept(live_path));
                 return false;
             }
             if (!try replaceLive(ctx, st, live_path, shown, .{ .link = found.link }, .{}, counts, snapshotted)) return false;
@@ -2330,7 +2356,11 @@ fn sweepStale(ctx: *app.Ctx, st: *State, in: StaleInput, units: *std.ArrayList(m
         switch (try mox.apply.removable.judge(ctx.alloc, ctx.io, jc, c.live_path, mox.apply.removable.wroteOf(c))) {
             .kept => {},
             .ignored => if (in.only != null) try ctx.out.print("  {s}: matched by .moxignore, left alone\n", .{shown}),
-            .gone, .same_file => if (!in.dry_run) try forgetAll(st, c.live_path),
+            .gone => if (!in.dry_run) try forgetAll(st, c.live_path),
+            .same_file => |twin| if (!in.dry_run) {
+                try st.forgetSameFile(c.live_path, twin);
+                try st.forgetProvenance(c.live_path);
+            },
             .now_dir => if (!in.dry_run) {
                 try forgetAll(st, c.live_path);
                 try ctx.out.print("  {s}: now a directory; its record is forgotten\n", .{shown});
@@ -2365,6 +2395,7 @@ fn removeStale(ctx: *app.Ctx, st: *State, c: mox.apply.stale.Candidate, in: Stal
     if (in.dry_run) {
         counts.removed += 1;
         try ctx.out.print("  would remove {s} (no longer managed)\n", .{shown});
+        if (found == .link) try noteLinkNotKept(ctx, c.live_path, try st.linkNotKept(c.live_path));
         return;
     }
     const snap: mox.apply.live_remove.Snap, const expect: ?[]const u8 = switch (found) {
@@ -2497,7 +2528,7 @@ fn applyRegularFile(ctx: *app.Ctx, st: *State, in: RegularInput, counts: *Counts
         if (disposition != .fresh_write) {
             const next: mox.state.Next = .{ .file = .{ .bytes = in.bytes, .segments = in.prov_items } };
             if (try st.droppedOf(in.live_path, try st.copyOf(in.live_path, live.?), next)) |x|
-                try state_cli.printDropped(ctx.out, display.of(in.live_path, context.paths.home), x, true);
+                try state_cli.printDropped(ctx.out, display.of(in.live_path, context.paths.home), x, context.paths.home, true);
         }
         return;
     }
@@ -2851,7 +2882,7 @@ fn applyPartialFile(ctx: *app.Ctx, st: *State, in: PartialInput, counts: *Counts
             try ctx.out.print("  would write {s}\n", .{shown});
             if (try st.provenanceNamesSecret(live_path)) {
                 if (try st.droppedOf(live_path, try st.copyOf(live_path, live_text), .unrecorded)) |x|
-                    try state_cli.printDropped(ctx.out, display.of(live_path, context.paths.home), x, true);
+                    try state_cli.printDropped(ctx.out, display.of(live_path, context.paths.home), x, context.paths.home, true);
             }
         }
         return;

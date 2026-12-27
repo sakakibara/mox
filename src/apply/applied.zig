@@ -125,13 +125,68 @@ pub const CanonicalMissing = union(enum) {
     unrecorded,
 };
 
-/// A symlink record: the target mox planted, and the part that planted it.
+/// What a link record says built the link mox planted.
+pub const LinkMark = enum {
+    /// mox resolved no secret into its target.
+    plain,
+    /// Its target held a secret mox resolved.
+    secret,
+    /// An earlier mox recorded it without saying whether a secret built it.
+    unmarked,
+
+    /// The mark of a record that keeps its target when plain and says so
+    /// when secret.
+    pub fn of(target: ?[]const u8, secret: bool) LinkMark {
+        if (target != null) return .plain;
+        return if (secret) .secret else .unmarked;
+    }
+};
+
+/// A symlink record: the hash of the target mox planted (`linkHash`), the
+/// target itself only when no secret built it, and the part that planted
+/// it. A reader compares a live link with it, and never reads its target
+/// back.
 pub const SymlinkRecord = struct {
-    target: []const u8,
+    sha256: [hash_hex_len]u8,
+    target: ?[]const u8 = null,
+    secret: bool = false,
     /// Put back by rollback: drift until it is applied again.
     rolled_back: bool = false,
     part: [hash_hex_len]u8,
+
+    /// Whether `live_target`, a link's target, is the one recorded.
+    pub fn matches(r: SymlinkRecord, live_target: []const u8) bool {
+        return std.mem.eql(u8, &r.sha256, &linkHash(live_target));
+    }
+
+    pub fn mark(r: SymlinkRecord) LinkMark {
+        return LinkMark.of(r.target, r.secret);
+    }
 };
+
+/// The sha256 a link record keeps of `target`, hashed in its link form:
+/// on Windows every `\` written `/`, the equivalence `sameSymlinkTarget`
+/// applies; elsewhere `target` as it is.
+pub fn linkHash(target: []const u8) [hash_hex_len]u8 {
+    return linkHashOf(builtin.os.tag == .windows, target);
+}
+
+fn linkHashOf(windows: bool, target: []const u8) [hash_hex_len]u8 {
+    var h = Sha256.init(.{});
+    if (windows) {
+        var buf: [256]u8 = undefined;
+        var rest = target;
+        while (rest.len > 0) {
+            const n = @min(rest.len, buf.len);
+            for (rest[0..n], buf[0..n]) |c, *o| o.* = if (c == '\\') '/' else c;
+            h.update(buf[0..n]);
+            rest = rest[n..];
+        }
+    } else h.update(target);
+    var digest: [Sha256.digest_length]u8 = undefined;
+    h.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
 
 /// What currently occupies a live path, inspected without following symlinks.
 pub const SymSite = union(enum) {
@@ -177,6 +232,19 @@ pub fn sameSymlinkTarget(a: []const u8, b: []const u8) bool {
         if (na != nb) return false;
     }
     return true;
+}
+
+test "linkHash: a backslash hashes as a slash on Windows only" {
+    try std.testing.expectEqualStrings(&contentHashHex("/a/b"), &linkHashOf(false, "/a/b"));
+    try std.testing.expectEqualStrings(&contentHashHex("/a/b"), &linkHashOf(true, "\\a\\b"));
+    try std.testing.expect(!std.mem.eql(u8, &contentHashHex("/a/b"), &linkHashOf(false, "\\a\\b")));
+    var back: [600]u8 = undefined;
+    var fwd: [600]u8 = undefined;
+    for (&back, &fwd, 0..) |*b, *f, i| {
+        b.* = if (i % 2 == 0) '\\' else 'x';
+        f.* = if (i % 2 == 0) '/' else 'x';
+    }
+    try std.testing.expectEqualStrings(&contentHashHex(&fwd), &linkHashOf(true, &back));
 }
 
 test "classify: no live file is a fresh write" {

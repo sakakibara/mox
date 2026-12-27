@@ -7921,7 +7921,7 @@ test "uninstall: at a terminal, a state it cannot open is refused before it asks
     try writeRepo(io, &tmp, "repo/src/.zshrc", "content\n");
     try writeRepo(io, &tmp, "state/trash/20260101T000000Z/src/.old", "recoverable\n");
     try writeRepo(io, &tmp, "state/v2/current", "20260101T000000Z\n");
-    try writeRepo(io, &tmp, "state/v2/gen/20260101T000000Z.json", "{\"v\":3}");
+    try writeRepo(io, &tmp, "state/v2/gen/20260101T000000Z.json", "{\"v\":4}");
     try testutil.markState(h);
     var env = try gitEnv(h);
     try env.put("MOX_REPO", h.repo);
@@ -7934,7 +7934,7 @@ test "uninstall: at a terminal, a state it cannot open is refused before it asks
         &.{ "script", "-qec", try std.fmt.allocPrint(a, "'{s}' uninstall", .{exe}), "/dev/null" };
     const r = std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = h.home }, .environ_map = &env }) catch return error.SkipZigTest;
     const said = try std.mem.concat(a, u8, &.{ r.stdout, r.stderr });
-    try std.testing.expect(std.mem.indexOf(u8, said, "state written by a newer mox (v3)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "state written by a newer mox (v4)") != null);
     try std.testing.expect(std.mem.indexOf(u8, said, "? [y/N]") == null);
     try std.testing.expect(exists(io, try std.fs.path.join(a, &.{ h.state, "trash" })));
 }

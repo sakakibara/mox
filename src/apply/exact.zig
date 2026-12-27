@@ -222,6 +222,7 @@ fn sweepDir(
     if (opts.dry_run) {
         result.removed += 1;
         try stdout.print("  would remove {s}/ (unmanaged, exact dir)\n", .{live_path});
+        for (try snapshot.treeLinks(arena, io, live_path)) |l| try noteLink(opts, stdout, l.live);
         return;
     }
     // The whole tree -- files, links, and every directory with its mode --
@@ -255,6 +256,7 @@ fn sweepOther(
     if (opts.dry_run) {
         result.removed += 1;
         try stdout.print("  would remove {s} (unmanaged, exact dir)\n", .{live_path});
+        if (applied.inspectSymSite(io, arena, live_path) == .symlink) try noteLink(opts, stdout, live_path);
         return;
     }
     // A symlink is kept as a link, so rollback can put it back.
@@ -263,6 +265,13 @@ fn sweepOther(
         else => .special,
     };
     try report(liveRemove(arena, io, opts, live_path, snap, null), live_path, "", stdout, stderr, result);
+}
+
+/// Say, for a dry run, that the snapshot of the link at `live_path` would
+/// keep no target of it, as the run says it once it commits.
+fn noteLink(opts: Options, stdout: *Io.Writer, live_path: []const u8) !void {
+    const why = (try opts.st.linkNotKept(live_path)) orelse return;
+    try snapshot.writeLinkNote(stdout, snapshot.HomePath{ .home = opts.home, .path = live_path }, why, opts.home, true);
 }
 
 /// True if any entry under `dir_live`, at any depth, is ignored per `ruleset`

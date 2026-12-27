@@ -735,7 +735,9 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
     // before this body runs. `--force` was already applied to the named path
     // by the ignore check above, and stops there -- see `runRecursive`.
     if (a.recursive) return addtree.runRecursive(ctx, live_path, a.seed_once, if (a.cleartext_secrets) null else draft);
-    if (!a.cleartext_secrets and try refusedForSecret(ctx, draft, live_path)) {
+    // Only an add that owns part of the file captures it through a link.
+    const through = (try collectRepeated(ctx.alloc, ctx.argv, "own")).len + (try collectRepeated(ctx.alloc, ctx.argv, "own-absent")).len + (try collectRepeated(ctx.alloc, ctx.argv, "disown")).len > 0;
+    if (!a.cleartext_secrets and try refusedForSecret(ctx, draft, live_path, through)) {
         try ctx.err.writeAll("mox add: nothing was added\n");
         return 1;
     }
@@ -1052,23 +1054,43 @@ pub fn secretLinesOf(arena: std.mem.Allocator, st: *mox.state.Draft, live: []con
 }
 
 /// Refuse to add `live` when it would carry a secret mox wrote into the
-/// repo, naming its lines by number only. A path whose source exists is
-/// left for `addFile` to report as managed.
-pub fn refusedForSecret(ctx: *app.Ctx, st: *mox.state.Draft, live: []const u8) !bool {
+/// repo, naming its lines by number only, or when it is a link not vouched
+/// for as one no secret built (`Draft.linkNotKept`), whatever it points to
+/// now: mox keeps nothing to tell a re-point from the link it planted. The
+/// records of every path that names the same link or file judge it (the
+/// identity rule), however `live` is spelled. A live symlink is judged as a
+/// link, never by the file it points to, unless `through`: an add that
+/// captures that file through the link, which the records of every path
+/// naming that file judge. A path whose source exists is left for `addFile`
+/// to report as managed.
+pub fn refusedForSecret(ctx: *app.Ctx, st: *mox.state.Draft, live: []const u8, through: bool) !bool {
     const home = ctx.context.?.paths.home;
     const rel = try mox.source.path.liveKeyRelToHome(ctx.alloc, home, live);
     if (Io.Dir.cwd().access(ctx.io, try std.fs.path.join(ctx.alloc, &.{ ctx.context.?.paths.repo_dir, "src", rel }), .{})) |_| return false else |_| {}
     switch (mox.apply.applied.inspectSymSite(ctx.io, ctx.alloc, live)) {
         .absent, .directory => return false,
-        .symlink, .other => {},
+        .symlink => if (try st.linkNotKept(live)) |why| {
+            try ctx.err.print("mox add: {f}: ", .{display.of(live, home)});
+            if (why.at) |at| try mox.apply.snapshot.writeAliasReason(ctx.err, why.why, display.of(at, home)) else try ctx.err.writeAll(switch (why.why) {
+                .secret => "mox planted a link here from a secret",
+                .secret_target => "its target is one mox planted from a secret",
+                .unmarked => "an earlier mox recorded a link here without saying whether a secret built it",
+                .unmarked_residue => "an earlier mox kept a link here without saying whether a secret built it",
+            });
+            try ctx.err.writeAll(", so adding it could put the value in the repo. Write its source with the secret's reference, or pass --cleartext-secrets to add it as it is\n");
+            return true;
+        } else if (!through) return false,
+        .other => {},
     }
     if (mox.apply.write.guardLiveRead(ctx.io, live) != .readable) return false;
+    const key = for (try st.fileRecordPaths(live, through)) |k| {
+        if (try st.wroteSecret(k)) break k;
+    } else return false;
     const content = Io.Dir.cwd().readFileAlloc(ctx.io, live, ctx.alloc, .limited(64 * 1024 * 1024)) catch |e| {
-        if (!try st.wroteSecret(live)) return false;
         try ctx.err.print("mox add: {f}: mox wrote a secret into this file, and it cannot be read to tell whether one is left: {s}\n", .{ display.of(live, home), @errorName(e) });
         return true;
     };
-    const found = (try secretLinesOf(ctx.alloc, st, live, content)) orelse return false;
+    const found = (try secretLinesOf(ctx.alloc, st, key, content)) orelse return false;
     const w = ctx.err;
     try w.print("mox add: {f}: mox wrote a secret into this file, so adding it would put the value in the repo", .{display.of(live, home)});
     if (found.no_outline) {

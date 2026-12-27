@@ -39,8 +39,11 @@ pub const Report = struct {
     /// `doctor --fix` started over from an empty state.
     restarted: bool = false,
     /// With writes off: the generations recovery would have written.
-    unwritten: std.ArrayList(Generation) = .empty,
+    unwritten: std.ArrayList(Unwritten) = .empty,
 };
+
+/// A generation recovery folded in memory only, and the journal it folded.
+pub const Unwritten = struct { gen: Generation, journal: []const u8 };
 
 /// What `current` holds: the generation it names and that one's parent.
 pub const Current = struct { id: []const u8, parent: ?[]const u8 };
@@ -162,11 +165,12 @@ const Exclusion = struct {
 /// current and the bytes of `current`.
 pub fn recover(arena: std.mem.Allocator, io: Io, store: Store, start: Loaded, opts: RecoverOptions, report: *Report) !Loaded {
     var at = start;
-    const names = try journalIds(arena, io, store);
+    const pending = try journals(arena, io, store);
     var excl: Exclusion = .{};
     defer excl.release();
-    for (names) |jid| {
-        const path = try store.journalPath(arena, jid);
+    for (pending) |pj| {
+        const jid = pj.id;
+        const path = pj.path;
         const bytes = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024 * 1024)) catch continue;
         const parsed = try journal.parse(arena, bytes);
         if (opts.unlocked) {
@@ -227,8 +231,12 @@ pub fn recover(arena: std.mem.Allocator, io: Io, store: Store, start: Loaded, op
         folded.displaced = .empty;
         var changed = j.header.expects_private;
         for (j.ops) |op| {
-            try applyOp(arena, &folded, op);
+            try applyOp(arena, &folded, op, pj.version);
             changed = true;
+        }
+        if (folded.read_as < generation.version) {
+            try seedReleasedLinks(arena, io, store, &folded);
+            folded.read_as = generation.version;
         }
         if (j.header.expects_private) {
             var f = folded.flags.get(&j.header.part) orelse generation.Flags{};
@@ -254,11 +262,28 @@ pub fn recover(arena: std.mem.Allocator, io: Io, store: Store, start: Loaded, op
             try writeGeneration(arena, io, store, folded);
             try durable.writeFile(io, store.current, cur_bytes);
             Io.Dir.cwd().deleteFile(io, path) catch {};
-        } else try report.unwritten.append(arena, folded);
+        } else try report.unwritten.append(arena, .{ .gen = folded, .journal = path });
         at = .{ .gen = folded, .base = cur_bytes };
         try report.recovered.append(arena, jid);
     }
     return at;
+}
+
+/// Seed `g`, the first generation this version makes over a current an
+/// earlier version wrote, with an unmarked link residue at every path a
+/// retained generation of that version records as a link and `g` records
+/// nothing at: an earlier version forgot a released link's record and kept
+/// nothing, so such a link reads as one the user made.
+pub fn seedReleasedLinks(arena: std.mem.Allocator, io: Io, store: Store, g: *Generation) !void {
+    const inv = try retention.inventory(arena, io, store);
+    for (inv.gens) |l| {
+        if (l.gen.read_as >= generation.version) continue;
+        for (l.gen.paths.keys(), l.gen.paths.values()) |k, e| {
+            const rec = e.link orelse continue;
+            if (g.paths.contains(k) or g.link_residue.contains(k)) continue;
+            try g.link_residue.put(arena, k, .{ .sha256 = rec.sha256 });
+        }
+    }
 }
 
 fn eqlOpt(a: ?[]const u8, b: ?[]const u8) bool {
@@ -270,19 +295,32 @@ pub fn currentLine(arena: std.mem.Allocator, id: []const u8, parent: ?[]const u8
     return if (parent) |p| std.fmt.allocPrint(arena, "{s} {s}\n", .{ id, p }) else std.fmt.allocPrint(arena, "{s}\n", .{id});
 }
 
-/// Every journal id under `pending/`, oldest first.
-pub fn journalIds(arena: std.mem.Allocator, io: Io, store: Store) ![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
+/// A journal under `pending/`: its run's id, where it is, and the
+/// generation version its values are in.
+pub const Pending = struct { id: []const u8, path: []const u8, version: i128 };
+
+/// Every journal under `pending/`, this version's and an earlier one's,
+/// oldest first.
+pub fn journals(arena: std.mem.Allocator, io: Io, store: Store) ![]const Pending {
+    var out: std.ArrayList(Pending) = .empty;
     var dir = Io.Dir.cwd().openDir(io, store.pending, .{ .iterate = true }) catch return out.items;
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |e| {
-        if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".jsonl")) continue;
-        const name = e.name[0 .. e.name.len - ".jsonl".len];
-        if (!id_mod.isId(name)) continue;
-        try out.append(arena, try arena.dupe(u8, name));
+        if (e.kind != .file) continue;
+        const n = journal.named(e.name) orelse continue;
+        if (!id_mod.isId(n.id)) continue;
+        try out.append(arena, .{
+            .id = try arena.dupe(u8, n.id),
+            .path = try std.fs.path.join(arena, &.{ store.pending, e.name }),
+            .version = n.version,
+        });
     }
-    std.mem.sort([]const u8, out.items, {}, id_mod.older);
+    std.mem.sort(Pending, out.items, {}, struct {
+        fn lt(_: void, a: Pending, b: Pending) bool {
+            return id_mod.older({}, a.id, b.id);
+        }
+    }.lt);
     return out.items;
 }
 
@@ -294,10 +332,12 @@ pub fn quarantine(arena: std.mem.Allocator, io: Io, store: Store, path: []const 
     try report.quarantined.append(arena, dest);
 }
 
-fn applyOp(arena: std.mem.Allocator, g: *Generation, op: journal.Op) !void {
+/// Apply `op`, of a journal whose values are in the form of generation
+/// version `ver`, to `g`.
+fn applyOp(arena: std.mem.Allocator, g: *Generation, op: journal.Op, ver: i128) !void {
     switch (op.map) {
         .paths => if (op.value) |v| {
-            const parsed = try parseOne(arena, "paths", op.key, v);
+            const parsed = try parseOne(arena, "paths", op.key, v, ver);
             try g.paths.put(arena, op.key, parsed.paths.get(op.key).?);
         } else {
             _ = g.paths.orderedRemove(op.key);
@@ -307,14 +347,19 @@ fn applyOp(arena: std.mem.Allocator, g: *Generation, op: journal.Op) !void {
         } else {
             _ = g.residue.orderedRemove(op.key);
         },
+        .link_residue => if (op.value) |v| {
+            try g.link_residue.put(arena, op.key, try generation.parseLinkResidue(v));
+        } else {
+            _ = g.link_residue.orderedRemove(op.key);
+        },
         .generators => if (op.value) |v| {
-            const parsed = try parseOne(arena, "generators", op.key, v);
+            const parsed = try parseOne(arena, "generators", op.key, v, ver);
             try g.generators.put(arena, op.key, parsed.generators.get(op.key).?);
         } else {
             _ = g.generators.orderedRemove(op.key);
         },
         .flags => if (op.value) |v| {
-            const parsed = try parseOne(arena, "flags", op.key, v);
+            const parsed = try parseOne(arena, "flags", op.key, v, ver);
             try g.flags.put(arena, op.key, parsed.flags.get(op.key).?);
         } else {
             _ = g.flags.orderedRemove(op.key);
@@ -328,12 +373,13 @@ fn applyOp(arena: std.mem.Allocator, g: *Generation, op: journal.Op) !void {
     }
 }
 
-/// One map entry parsed through a generation holding only it.
-fn parseOne(arena: std.mem.Allocator, map: []const u8, key: []const u8, v: json.Value) !Generation {
+/// One map entry, in the form of generation version `ver`, parsed through
+/// a generation holding only it.
+fn parseOne(arena: std.mem.Allocator, map: []const u8, key: []const u8, v: json.Value, ver: i128) !Generation {
     var inner: json.ObjectMap = .empty;
     try inner.put(arena, try generation.encodeKey(arena, key), v);
     var root: json.ObjectMap = .empty;
-    try root.put(arena, "v", .{ .integer = generation.version });
+    try root.put(arena, "v", .{ .integer = ver });
     try root.put(arena, "id", .{ .string = "x" });
     try root.put(arena, "kind", .{ .string = "recovered" });
     try root.put(arena, "run_kind", .{ .string = "recovered" });
@@ -455,7 +501,7 @@ test "recovery: a dead run's journal folds records, residue, generators, flags a
     try d.record(live, "new\n", "src/x");
     try d.persistProvenance(live, "", &.{});
     try d.setProduced("/g", &.{"/g/a"}, "src/g");
-    try d.recordSymlink("/l", "/t", "src/l");
+    try d.recordLink("/l", "/t", &.{}, "src/l");
     try d.markTombstones(&.{"/gone"}, @import("../apply/stale.zig").foldCase);
     try d.notePrivate();
     const jid = d.run_id.?;
@@ -466,7 +512,7 @@ test "recovery: a dead run's journal folds records, residue, generators, flags a
     try testing.expectEqualStrings(jid, g.id);
     try testing.expect(g.kind == .recovered and g.run_kind == .apply);
     try testing.expect(g.paths.get(live).?.file.?.provenance_blob != null);
-    try testing.expectEqualStrings("/t", g.paths.get("/l").?.link.?.target);
+    try testing.expectEqualStrings("/t", g.paths.get("/l").?.link.?.target.?);
     try testing.expectEqualStrings("/g/a", g.generators.get("/g").?.produced[0]);
     const flags = g.flags.get(&d.part).?;
     try testing.expect(flags.expects_private);
@@ -529,12 +575,15 @@ test "recovery: a finished commit's journal is deleted, a headerless one too" {
     try durable.writeFile(io, f.store.current, try currentLine(a, jid, null));
     d.jnl.?.close(io);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = try f.store.journalPath(a, "20200101T000000Z"), .data = "" });
+    const earlier_empty = try std.fs.path.join(a, &.{ f.store.pending, "20200101T000001Z.jsonl" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = earlier_empty, .data = "" });
 
     const r = try f.load(true, false);
     try testing.expectEqualStrings(jid, r.at.gen.?.id);
     try testing.expectEqual(@as(usize, 0), r.report.recovered.items.len);
     try testing.expect(!f.exists(try f.store.journalPath(a, jid)));
     try testing.expect(!f.exists(try f.store.journalPath(a, "20200101T000000Z")));
+    try testing.expect(!f.exists(earlier_empty));
 }
 
 test "recovery: a written generation is adopted only when its parent is the one loaded, a torn current and a fresh install included" {
@@ -631,6 +680,91 @@ test "recovery: an unlocked reader never folds the journal of a run still alive"
     try testing.expect(locked.at.gen != null);
 }
 
+test "recovery: an earlier version's journal is folded at its version, its link records unmarked and its displaced links kept as an earlier version's" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const f = try Fixture.init(a, io, &tmp);
+    const part = @import("../apply/applied.zig").contentHashHex("p");
+    var bytes: std.ArrayList(u8) = .empty;
+    try bytes.appendSlice(a, try journal.headerLine(a, .{ .holder = "1 - boot-1", .base = "", .run_kind = .apply, .part = part, .part_info = .{ .repo = "/r", .home = "/h" } }));
+    const v2_link = try std.fmt.allocPrint(a, "{{\"kind\":\"link\",\"link\":{{\"rolled_back\":false,\"target\":\"/EARLIER-SECRET\"}},\"part\":\"{s}\",\"source_key\":null}}", .{&part});
+    try bytes.print(a, "{{\"key\":\"/h/l\",\"set\":\"paths\",\"value\":{s}}}\n", .{v2_link});
+    try bytes.appendSlice(a, "{\"key\":\"l\",\"set\":\"displaced\",\"value\":{\"root\":null,\"target\":\"/EARLIER-SECRET\",\"type\":\"link\"}}\n");
+    try durable.makeDir(io, f.store.pending);
+    const path = try std.fs.path.join(a, &.{ f.store.pending, "20200101T000000Z.jsonl" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes.items });
+
+    const r = try f.load(true, false);
+    const g = r.at.gen.?;
+    try testing.expectEqualStrings("20200101T000000Z", g.id);
+    const l = g.paths.get("/h/l").?.link.?;
+    try testing.expect(l.mark() == .unmarked);
+    try testing.expectEqualSlices(u8, &@import("../apply/applied.zig").linkHash("/EARLIER-SECRET"), &l.sha256);
+    try testing.expect(g.displaced.get("l").?.sha256 == null);
+    try testing.expectEqualStrings("/EARLIER-SECRET", g.displaced.get("l").?.target.?);
+    try testing.expect(!f.exists(path));
+    var paths_only = g;
+    paths_only.displaced = .empty;
+    try testing.expect(std.mem.indexOf(u8, try generation.serialize(a, paths_only), "EARLIER") == null);
+}
+
+test "recovery: a run killed after noting a link it plants from a secret, before recording it, folds to that link not vouched for, the plain record before it gone" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const f = try Fixture.init(a, io, &tmp);
+    const first = try f.draft("", null);
+    try first.recordLink("/h/l", "/plain", &.{}, null);
+    _ = (try commit(first, .{})).?;
+    const before = try f.load(true, false);
+    const d = try f.draft(before.at.base, before.at.gen);
+    _ = try d.notePlanting("/h/l", .{ .sha256 = @import("../apply/applied.zig").linkHash("/SECRET"), .secret = true });
+    d.jnl.?.close(io);
+    const r = try f.load(true, false);
+    try testing.expect(r.at.gen.?.paths.get("/h/l") == null);
+    try testing.expect(r.at.gen.?.link_residue.get("/h/l").?.secret);
+}
+
+test "recovery: a fold over a current an earlier version wrote notes the links its retained generations record and the current does not" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const f = try Fixture.init(a, io, &tmp);
+    const part = @import("../apply/applied.zig").contentHashHex("p");
+    try durable.makeDir(io, f.store.gen);
+    const g1 = try std.fmt.allocPrint(a, "{{\"v\":2,\"id\":\"20200101T000000Z\",\"kind\":\"apply\",\"run_kind\":\"apply\",\"paths\":{{\"/h/released\":{{\"part\":\"{s}\",\"kind\":\"link\",\"link\":{{\"target\":\"/EARLIER\",\"rolled_back\":false}}}}}}}}", .{&part});
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try f.store.genPath(a, "20200101T000000Z"), .data = g1 });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try f.store.genPath(a, "20200101T000001Z"), .data = "{\"v\":2,\"id\":\"20200101T000001Z\",\"parent\":\"20200101T000000Z\",\"kind\":\"remove\",\"run_kind\":\"remove\"}" });
+    const base = "20200101T000001Z 20200101T000000Z\n";
+    try durable.writeFile(io, f.store.current, base);
+    var bytes: std.ArrayList(u8) = .empty;
+    try bytes.appendSlice(a, try journal.headerLine(a, .{ .holder = "1 - boot-1", .base = base, .run_kind = .apply, .part = part, .part_info = .{ .repo = "/r", .home = "/h" } }));
+    try bytes.appendSlice(a, try journal.opLine(a, .{ .map = .residue, .key = "/h/other", .value = .{ .string = try a.dupe(u8, &part) } }));
+    try durable.makeDir(io, f.store.pending);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ f.store.pending, "20200101T000002Z.jsonl" }), .data = bytes.items });
+
+    var report: Report = .{};
+    const start = try loadCurrent(a, io, f.store, &report);
+    const r = try recover(a, io, f.store, start, .{ .writes = true }, &report);
+    const g = r.gen.?;
+    try testing.expectEqualStrings("20200101T000002Z", g.id);
+    const res = g.link_residue.get("/h/released").?;
+    try testing.expect(!res.secret);
+    try testing.expectEqualSlices(u8, &@import("../apply/applied.zig").linkHash("/EARLIER"), &res.sha256);
+    const written = (try readGeneration(a, io, f.store, g.id, null)).?;
+    try testing.expect(written.link_residue.contains("/h/released"));
+}
+
 test "commit: a run that changed nothing commits nothing and removes its journal" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -659,7 +793,7 @@ test "commit: a current that moved since the load refuses, and the run's journal
     try durable.makeDir(io, f.store.v2);
     try durable.writeFile(io, f.store.current, "20200101T000000Z\n");
     try testing.expectError(error.StateChanged, commit(d, .{}));
-    try testing.expect(f.exists(try std.fs.path.join(a, &.{ f.store.quarantine, try std.fmt.allocPrint(a, "{s}.jsonl", .{d.run_id.?}) })));
+    try testing.expect(f.exists(try std.fs.path.join(a, &.{ f.store.quarantine, try std.fmt.allocPrint(a, "{s}.v3.jsonl", .{d.run_id.?}) })));
 }
 
 test "quarantine: a move never replaces a file already there" {

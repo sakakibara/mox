@@ -564,7 +564,7 @@ test "commit golden: a symlink target synced to its source" {
         \\coupling/graph.json 353b9360c0adad2a
         \\part 0 expects-private no
         \\path {~/mylink}
-        \\  link /tmp/mox-new-target
+        \\  link f6c2be7f999ec9b8f6529ddc7d1ca0cbd17c8bf00d627e194bcf5eec268b5ab2 plain
         \\
     ;
     try expectGolden(a, io, h, res, &.{}, want);
@@ -956,7 +956,7 @@ test "commit golden: a symlink, a generator leaf and a text file committed in on
         \\  file 3082dc99cc937277c19a139865ea640ff58cea0e750c5b28f73ce920d77e0eca cache 3082dc99cc937277c19a139865ea640ff58cea0e750c5b28f73ce920d77e0eca
         \\  provenance c6c6603f72035924e7b6257a64fe82372caa93f7366bbccdc3f3c62bb8451344
         \\path {~/mylink}
-        \\  link /tmp/mox-new-target
+        \\  link f6c2be7f999ec9b8f6529ddc7d1ca0cbd17c8bf00d627e194bcf5eec268b5ab2 plain
         \\
     ;
     try expectGolden(a, io, h, res, &.{}, want);
@@ -1127,7 +1127,7 @@ test "commit golden: a partial file and a symlink committed in one run" {
         \\path {~/app.toml}
         \\  owned own tui.keymap.global secret
         \\path {~/mylink}
-        \\  link /tmp/mox-new-target
+        \\  link f6c2be7f999ec9b8f6529ddc7d1ca0cbd17c8bf00d627e194bcf5eec268b5ab2 plain
         \\
     ;
     try expectGolden(a, io, h, res, &.{}, want);

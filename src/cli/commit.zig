@@ -2656,7 +2656,8 @@ fn commitOpened(ctx: *app.Ctx, st: *State, sty: style.Style, dry_run: bool, yes:
             mismatch = true;
             continue;
         }
-        try st.recordSymlink(s.live_path, s.new_target, s.source_key);
+        // Plain: a target that may hold a secret is never routed here.
+        try st.recordLink(s.live_path, s.new_target, &.{}, s.source_key);
         try ctx.out.print("  committed {f}\n", .{display.of(s.live_path, m_state.home)});
         committed_count += 1;
     }
@@ -5285,25 +5286,26 @@ fn emptyDocText(format: commit_struct.Format) []const u8 {
 /// value), and literal-syncing would bake that resolved value into the
 /// source, permanently discarding the capture -- so this always refuses, and
 /// a secret-derived target is never even considered for a literal write. A
-/// live target holding a value this run resolved is refused too, before
-/// anything prints it.
+/// live target holding a value this run resolved is refused too, and so is
+/// a link not vouched for as one no secret built (`Draft.linkNotKeptAs`),
+/// before anything prints its target.
 fn processSymlinkFile(
     cc: *const ClassCtx,
     ra: *const RunAccum,
     file: mox.source.tree.ManagedFile,
     fidx: usize,
-    st: *const State,
+    st: *State,
     sym_syncs: *std.ArrayList(SymSync),
 ) !HunkOutcome {
     const site = mox.apply.applied.inspectSymSite(cc.io, cc.arena, file.live_path);
-    const recorded_target = st.readSymlink(file.live_path);
+    const recorded = st.readSymlink(file.live_path);
     // A directory, a plain file, or an absent path where a symlink belongs is
     // not something `keep` can route (no target string to compare against) --
     // `mox apply` is the resolution for those (`--overwrite` where they
     // drifted), not commit. Where mox recorded a link, the replacement is
     // drift left undone.
     if (site != .symlink) {
-        if (recorded_target == null or site == .absent) return .cont;
+        if (recorded == null or site == .absent) return .cont;
         if (mox.apply.write.guardLiveRead(cc.io, file.live_path) == .special) {
             try reportSpecial(cc, ra, file.live_path, fidx, true);
             return .cont;
@@ -5335,7 +5337,7 @@ fn processSymlinkFile(
     // drift covers both an already-matching link and a "safe reassert" (the
     // live link is exactly what mox last wrote, and only a binding changed
     // since) -- neither needs `keep`.
-    if (mox.apply.drift.symlinkDisposition(site, recorded_target, composed_target, false) != .drift) return .cont;
+    if (mox.apply.drift.symlinkDisposition(site, recorded, composed_target, false) != .drift) return .cont;
 
     const has_secret = mox.provenance.map.hasSecret(link.segments);
     const has_capture = has_secret or hasInterpolated(prov.items);
@@ -5358,6 +5360,29 @@ fn processSymlinkFile(
             "  manual: {f} (symlink target changed, but its target {s} -- edit the source directly)\n",
             .{ display.of(file.live_path, cc.m_state.home), why },
         );
+        ra.manual_count.* += 1;
+        ra.manual_hunks[fidx] += 1;
+        ra.pending.* = true;
+        return .cont;
+    }
+    // The link's record, or what its release left, judged as the next apply
+    // marks it: the live link may be the one mox planted from a secret.
+    if (try st.linkNotKeptAs(file.live_path, composed_target, has_secret)) |why| {
+        try cc.stdout.print("  manual: {f} (symlink target changed, but ", .{display.of(file.live_path, cc.m_state.home)});
+        if (why.at) |at| try mox.apply.snapshot.writeAliasReason(cc.stdout, why.why, display.of(at, cc.m_state.home)) else try cc.stdout.writeAll(switch (why.why) {
+            .secret => "mox planted it from a secret",
+            .secret_target => "its target is one mox planted from a secret",
+            .unmarked => "an earlier mox recorded it without saying whether a secret built it",
+            .unmarked_residue => "an earlier mox kept a link here without saying whether a secret built it",
+        });
+        // A reason another path gives may judge a link of the user's own.
+        try cc.stdout.writeAll(switch (why.why) {
+            .secret, .secret_target => if (why.at != null)
+                "; keeping could put the value in the source -- edit the source directly)\n"
+            else
+                "; keeping would put the value in the source -- edit the source directly)\n",
+            .unmarked, .unmarked_residue => " -- edit the source directly)\n",
+        });
         ra.manual_count.* += 1;
         ra.manual_hunks[fidx] += 1;
         ra.pending.* = true;
@@ -5388,9 +5413,9 @@ fn processSymlinkFile(
         return .cont;
     }
 
-    // No recorded target: mox never wrote this link, so no non-interactive
-    // mode adopts its target into the source.
-    if (recorded_target == null and !cc.interactive) {
+    // No record: mox never wrote this link, so no non-interactive mode
+    // adopts its target into the source.
+    if (recorded == null and !cc.interactive) {
         ra.manual_count.* += 1;
         ra.manual_hunks[fidx] += 1;
         ra.pending.* = true;

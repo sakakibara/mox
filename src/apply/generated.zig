@@ -292,7 +292,14 @@ fn actOnLeaf(
             result.ignored += 1;
             return;
         },
-        .same_file, .gone => {
+        .same_file => |twin| {
+            if (!opts.dry_run) {
+                try opts.st.forgetSameFile(live_path, twin);
+                try opts.st.forgetProvenance(live_path);
+            }
+            return;
+        },
+        .gone => {
             if (!opts.dry_run) try forgetRecords(opts.st, live_path);
             return;
         },
@@ -324,6 +331,8 @@ fn actOnLeaf(
     if (opts.dry_run) {
         result.removed += 1;
         try stdout.print("  would remove {s} (generated, no longer produced)\n", .{shown});
+        if (found == .link) if (try opts.st.linkNotKept(live_path)) |why|
+            try snapshot.writeLinkNote(stdout, snapshot.HomePath{ .home = opts.home, .path = live_path }, why, opts.home, true);
         return;
     }
     switch (found) {
