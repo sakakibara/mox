@@ -12,6 +12,11 @@ All notable changes to mox are documented here. The format follows
   line -- a `default` line, or a region that is false on this machine --
   is reported `manual` and left unchanged; it was rewritten to the bare
   new target, losing those lines, another machine's target among them.
+- `mox status` says why a symlink source failed to compose, as it does
+  for a regular file: its `ERROR` row names the error and, where compose
+  reports one, the failing item, such as
+  `(compose failed: UnknownMachineField: machine.nosuch)`; it named only
+  the path.
 
 ## [0.15.1] - 2026-12-20
 

@@ -320,6 +320,21 @@ fn staleRows(
     }
 }
 
+/// The `ERROR` row of a file that failed to compose: a format violation's
+/// report, else the error and the failing item `diag` names. A symlink and a
+/// regular file both print through this, so the two rows say the same thing.
+fn composeFailedRow(rows: *std.Io.Writer, shown: []const u8, annot: []const u8, e: anyerror, diag: *const mox.compose.interp.Diag) !void {
+    if (e == error.FormatViolation) {
+        const rep_ = mox.compose.validate.splitReport(diag.capture() orelse "?");
+        try rows.print("  {s:<8} {s}{s} ({s})\n", .{ Label.err.text(), shown, annot, rep_.head });
+        try mox.compose.validate.writeMore(rows, rep_.more);
+    } else if (diag.capture()) |cap| {
+        try rows.print("  {s:<8} {s}{s} (compose failed: {s}: {s})\n", .{ Label.err.text(), shown, annot, @errorName(e), cap });
+    } else {
+        try rows.print("  {s:<8} {s}{s} (compose failed: {s})\n", .{ Label.err.text(), shown, annot, @errorName(e) });
+    }
+}
+
 /// Map an apply disposition to its status label. `MISSING`/`OUTDATED`/`DRIFT`
 /// each mean `mox apply` would change the file, so all three set the exit
 /// code; `clean` does not. `GATED` and `ERROR` are handled by the caller.
@@ -511,9 +526,10 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
         // (perpetual DRIFT) or aborting on a link to a directory. Mirror
         // apply's symlink classification, read-only.
         if (file.is_symlink) {
-            const composed = mox.compose.composeFile(ctx.alloc, ctx.io, file, &bindings, &m_state, secrets) catch {
+            var diag: mox.compose.interp.Diag = .{};
+            const composed = mox.compose.composeFileTracked(ctx.alloc, ctx.io, file, &bindings, &m_state, secrets, null, &diag) catch |e| {
+                try composeFailedRow(rows, shown, "", e, &diag);
                 tally.add(.err);
-                try rows.print("  {s:<8} {s}\n", .{ Label.err.text(), shown });
                 continue;
             };
             if (composed == null) {
@@ -536,15 +552,7 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
         const annot = try ownAnnotation(ctx.alloc, file);
         var diag: mox.compose.interp.Diag = .{};
         const composed = mox.compose.composeFileTracked(ctx.alloc, ctx.io, file, &bindings, &m_state, secrets, null, &diag) catch |e| {
-            if (e == error.FormatViolation) {
-                const rep_ = mox.compose.validate.splitReport(diag.capture() orelse "?");
-                try rows.print("  {s:<8} {s}{s} ({s})\n", .{ Label.err.text(), shown, annot, rep_.head });
-                try mox.compose.validate.writeMore(rows, rep_.more);
-            } else if (diag.capture()) |cap| {
-                try rows.print("  {s:<8} {s}{s} (compose failed: {s}: {s})\n", .{ Label.err.text(), shown, annot, @errorName(e), cap });
-            } else {
-                try rows.print("  {s:<8} {s}{s} (compose failed: {s})\n", .{ Label.err.text(), shown, annot, @errorName(e) });
-            }
+            try composeFailedRow(rows, shown, annot, e, &diag);
             tally.add(.err);
             continue;
         };
