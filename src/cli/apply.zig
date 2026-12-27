@@ -553,7 +553,10 @@ fn applyPass(
 
         if (composed) |bytes| {
             if (file.is_symlink) {
-                const target = std.mem.trim(u8, bytes, " \t\r\n");
+                const link = try mox.provenance.map.linkTarget(ctx.alloc, bytes, prov.items);
+                const target = link.target;
+                // Every value resolved so far, the link's own among them.
+                const shown_target = try mox.provenance.shapes.linkShown(ctx.alloc, target, link.segments, try secret_cache.values(ctx.alloc));
 
                 // Inspect the live path WITHOUT following the link, so an
                 // existing regular file / dir / different symlink is protected
@@ -566,7 +569,7 @@ fn applyPass(
                 if (disposition == .unchanged) {
                     counts.unchanged += 1;
                     if (!dry_run) try st.recordSymlink(file.live_path, target, file.source_base_path);
-                    try ctx.out.print("  unchanged {s} -> {s}\n", .{ shown, target });
+                    try ctx.out.print("  unchanged {s} -> {s}\n", .{ shown, shown_target });
                     continue;
                 }
                 if (disposition == .drift and !force) {
@@ -577,8 +580,8 @@ fn applyPass(
                 if (dry_run) {
                     counts.ok += 1;
                     if (written != null) {
-                        try ctx.out.print("  would replace the file mox wrote at {s} with a symlink -> {s}\n", .{ shown, target });
-                    } else try ctx.out.print("  would symlink {s} -> {s}\n", .{ shown, target });
+                        try ctx.out.print("  would replace the file mox wrote at {s} with a symlink -> {s}\n", .{ shown, shown_target });
+                    } else try ctx.out.print("  would symlink {s} -> {s}\n", .{ shown, shown_target });
                     if (site == .other) {
                         const live = written orelse snapshotContentForSite(ctx.io, ctx.alloc, file.live_path, site);
                         if (try st.droppedOf(file.live_path, try st.copyOf(file.live_path, live), .link)) |x|
@@ -603,7 +606,7 @@ fn applyPass(
                     };
                     try st.recordSymlink(file.live_path, target, file.source_base_path);
                     counts.ok += 1;
-                    try ctx.out.print("  symlinked {s} -> {s} (directory backed up)\n", .{ shown, target });
+                    try ctx.out.print("  symlinked {s} -> {s} (directory backed up)\n", .{ shown, shown_target });
                     continue;
                 }
                 // Snapshot whatever is there before destroying it, and refuse
@@ -631,8 +634,8 @@ fn applyPass(
                 try st.recordSymlink(file.live_path, target, file.source_base_path);
                 counts.ok += 1;
                 if (written != null) {
-                    try ctx.out.print("  replaced the file mox wrote at {s} with a symlink -> {s}\n", .{ shown, target });
-                } else try ctx.out.print("  symlinked {s} -> {s}\n", .{ shown, target });
+                    try ctx.out.print("  replaced the file mox wrote at {s} with a symlink -> {s}\n", .{ shown, shown_target });
+                } else try ctx.out.print("  symlinked {s} -> {s}\n", .{ shown, shown_target });
             } else if (file.own_paths.len > 0) {
                 if (!try dropPlantedLink(ctx, st, file.live_path, dry_run, force, &units, &counts, &snapshotted)) continue;
                 try applyPartialFile(ctx, st, .{

@@ -590,7 +590,11 @@ A re-pointed symlink is kept by writing its new target into the source
 only when the source holds nothing but its current target line. A source
 with any other line, such as a directive or a region, and one whose
 target comes from a capture or a secret, is reported `manual: <path>
-(symlink target changed, but ...)` and left as it is.
+(symlink target changed, but ...)` and left as it is. So is a link whose
+new target holds a value the run resolved, in any form mox writes it in
+or without the whitespace at its edges when at least 8 bytes are left:
+`its target may hold a secret: a target holding the value of
+<secret:URI>`, and the target is not printed.
 
 Two routed edits to one source that overlap and differ are never applied
 one over the other: the later hunk or key is manual, `conflicts with the
@@ -948,6 +952,13 @@ when at least 8 bytes are left, and each line of at least 8 bytes of a
 value of several lines;
 a shorter line, as common as `{`, is masked only in its own file, by the
 outline). The composed side is masked at the secrets its own render placed.
+A link's new line is `symlink -> ` followed by its target masked as
+`mox apply` masks it, with every value the source resolves, where apply
+masks with the values resolved before it prints the link: on a line a
+secret composed, a value is masked however short, also where the
+target's trim or a line break cuts it; on any line, a value in the forms
+above; and a line with a masked part shorter than 8 bytes is masked
+whole, since the text around it would give the value away.
 A live file mox last wrote with a resolved secret (its record was written
 for one, or its provenance names one) whose provenance is missing or records
 no outline is masked by this render's outline when the render reproduces

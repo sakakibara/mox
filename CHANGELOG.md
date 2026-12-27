@@ -57,8 +57,7 @@ All notable changes to mox are documented here. The format follows
   `when` line included, on every machine, and left a capture such as
   `<machine.home>` or `<env.X>` in the target as written. A
   `<secret:...>` in such a target, or in any symlink's overlay, now
-  resolves; as for any symlink, `mox apply` prints the resolved target
-  and mox state keeps it.
+  resolves; as for any symlink, mox state keeps it.
 - A symlink source keyed like a script (`.sh`, `.fish`, `.ps1`,
   `.zshrc`, ...) writes a capture's value into its link target as it
   is. mox encoded the value by the script's quoting rules: `mox apply`
@@ -133,16 +132,35 @@ All notable changes to mox are documented here. The format follows
   `<mox:redacted-line>`, since mox keeps no outline of a link and cannot
   tell who made one. diff printed in clear the target of a link apply
   removes because its source left the tree or replaces with a file, a
-  secret in it included. The new target is masked where its secret sits,
-  a value resolved into any link target is masked in every other file,
-  and a resolved value is also masked without the whitespace at its
-  edges, as a link target holds it, when at least 8 bytes are left.
+  secret in it included. The new link shows as `symlink -> ` followed
+  by its target masked as `mox apply` masks it, with every value the
+  source resolves, where apply masks with the values resolved before it
+  prints the link; a value resolved into any link target is masked in
+  every other file, and a resolved value is also masked without the
+  whitespace at its edges, as a link target holds it, when at least 8
+  bytes are left.
   `mox commit` now counts a value resolved into a link target among
   those it never writes into a source.
 - A live file `mox diff` cannot read is reported on stderr (`mox diff:
   <path>: read failed: <error>`), the rest of the run goes on, and diff
   exits 0, as it does for its other per-file errors. diff stopped the
   whole run with `mox: error: <error>` and exited 1.
+- `mox apply` never prints a secret resolved into a symlink's target.
+  Each line that names the target (`would symlink`, `symlinked`,
+  `unchanged`, `replaced the file mox wrote at ... with a symlink`, and
+  the rest) shows `<mox:redacted-secret>` where the secret sits, and
+  wherever the target holds a value the run has resolved so far. A line
+  of the target with a masked part shorter than 8 bytes shows as
+  `<mox:redacted-secret>` whole, since the text around it would give the
+  value away. apply printed the target in clear.
+- `mox commit` reports a re-pointed symlink whose new target holds a
+  value the run resolved, in any form mox writes it in or without the
+  whitespace at its edges when at least 8 bytes are left, as `manual:
+  <path> (symlink target changed, but its target may hold a secret: a
+  target holding the value of <secret:URI> -- edit the source
+  directly)` and exits 1, by `--dry-run`, `--yes` and the prompt alike,
+  without printing the target. It printed the target and, when kept,
+  wrote it into the source.
 
 ## [0.15.1] - 2026-12-20
 

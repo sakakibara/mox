@@ -4058,6 +4058,170 @@ test "apply symlink: a dry run reports a foreign link as drift instead of propos
     try expectLinkTarget(io, a, live, "/tmp/somewhere-else");
 }
 
+test "apply symlink: a target resolved from a secret is masked on every line that prints it" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest; // no symlinks
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const secret = "LINKSECRET77";
+    const red = mox.provenance.map.secret_redaction;
+    const h = try testutil.setup(a, io, &tmp, .{ .create_repo_src = true, .extra_env = &.{.{ .name = "MOX_TEST_TOKEN", .value = secret }} });
+    const live = try h.liveOf("lnk");
+
+    // A file mox wrote, whose source then becomes a link to a secret.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/lnk", .data = "plain\n" });
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/lnk", .data = "/nonexistent/<secret:env:MOX_TEST_TOKEN>/x\n" });
+    try tmp.dir.createDirPath(io, "repo/.mox");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.mox/attributes.toml", .data = "[\"lnk\"]\nsymlink = true\n" });
+
+    const Step = struct { argv: []const []const u8, rc: u8 = 0, line: []const u8 };
+    const dry = &[_][]const u8{ "mox", "apply", "--dry-run" };
+    const real = &[_][]const u8{ "mox", "apply" };
+    const steps = [_]Step{
+        .{ .argv = dry, .line = "  would replace the file mox wrote at ~/lnk with a symlink -> /nonexistent/" ++ red ++ "/x\n" },
+        .{ .argv = real, .line = "  replaced the file mox wrote at ~/lnk with a symlink -> /nonexistent/" ++ red ++ "/x\n" },
+        .{ .argv = real, .line = "  unchanged ~/lnk -> /nonexistent/" ++ red ++ "/x\n" },
+    };
+    for (steps) |s| {
+        const r = try h.run(s.argv);
+        try std.testing.expectEqual(s.rc, r.rc);
+        try std.testing.expect(std.mem.indexOf(u8, r.out, try tilde(a, s.line)) != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.out, secret) == null);
+        try std.testing.expect(std.mem.indexOf(u8, r.err, secret) == null);
+    }
+    try expectLinkTarget(io, a, live, "/nonexistent/" ++ secret ++ "/x");
+
+    // A re-point of the link mox planted.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/lnk", .data = "/nonexistent/<secret:env:MOX_TEST_TOKEN>/y\n" });
+    const repoint = [_]Step{
+        .{ .argv = dry, .line = "  would symlink ~/lnk -> /nonexistent/" ++ red ++ "/y\n" },
+        .{ .argv = real, .line = "  symlinked ~/lnk -> /nonexistent/" ++ red ++ "/y\n" },
+    };
+    for (repoint) |s| {
+        const r = try h.run(s.argv);
+        try std.testing.expectEqual(s.rc, r.rc);
+        try std.testing.expect(std.mem.indexOf(u8, r.out, try tilde(a, s.line)) != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.out, secret) == null);
+        try std.testing.expect(std.mem.indexOf(u8, r.err, secret) == null);
+    }
+    try expectLinkTarget(io, a, live, "/nonexistent/" ++ secret ++ "/y");
+
+    // A directory where the link belongs, replaced by --overwrite.
+    try Io.Dir.cwd().deleteFile(io, live);
+    try tmp.dir.createDirPath(io, "home/lnk");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/lnk/inside.txt", .data = "kept\n" });
+    const over = [_]Step{
+        .{ .argv = real, .rc = 1, .line = "" },
+        .{ .argv = &.{ "mox", "apply", "--overwrite" }, .line = "  symlinked ~/lnk -> /nonexistent/" ++ red ++ "/y (directory backed up)\n" },
+    };
+    for (over) |s| {
+        const r = try h.run(s.argv);
+        try std.testing.expectEqual(s.rc, r.rc);
+        try std.testing.expect(std.mem.indexOf(u8, r.out, try tilde(a, s.line)) != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.out, secret) == null);
+        try std.testing.expect(std.mem.indexOf(u8, r.err, secret) == null);
+    }
+
+    // A fresh write where nothing stands.
+    try Io.Dir.cwd().deleteFile(io, live);
+    const fresh = try h.run(real);
+    try std.testing.expectEqual(@as(u8, 0), fresh.rc);
+    try std.testing.expect(std.mem.indexOf(u8, fresh.out, try tilde(a, "  symlinked ~/lnk -> /nonexistent/" ++ red ++ "/y\n")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, fresh.out, secret) == null);
+    try std.testing.expect(std.mem.indexOf(u8, fresh.err, secret) == null);
+    try expectLinkTarget(io, a, live, "/nonexistent/" ++ secret ++ "/y");
+}
+
+test "apply symlink: a secret target is masked where its provenance places the secret, as diff masks it" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest; // no symlinks
+    const io = std.testing.io;
+    const red = mox.provenance.map.secret_redaction;
+    const Case = struct { value: []const u8, value2: []const u8 = "unused-second-value", source: []const u8, shown: []const u8 };
+    const cases = [_]Case{
+        // Blank lines before the target, and lines of the value too short
+        // to be found but by their provenance, or to hide beside the text
+        // around them: each such line is masked whole.
+        .{ .value = "q1\nq2", .source = "\n\n/nonexistent/<secret:env:MOX_TEST_TOKEN>/x\n", .shown = red ++ "\n" ++ red },
+        // A value with whitespace at an edge the target trims.
+        .{ .value = "  /secret/edge77", .source = "<secret:env:MOX_TEST_TOKEN>/x\n", .shown = red ++ "/x" },
+        // A value of several lines.
+        .{ .value = "alpha-secret-1\nbravo-secret-2\ncharlie-secret-3", .source = "/nonexistent/<secret:env:MOX_TEST_TOKEN>/x\n", .shown = "/nonexistent/" ++ red ++ "\n" ++ red ++ "\n" ++ red ++ "/x" },
+        // The value also spelled literally, on its own line and another.
+        .{ .value = "LINKSECRET77", .source = "/nonexistent/<secret:env:MOX_TEST_TOKEN>/LINKSECRET77\nLINKSECRET77/x\n", .shown = "/nonexistent/" ++ red ++ "/" ++ red ++ "\n" ++ red ++ "/x" },
+        // A secret wholly in the whitespace the target trims is not in it.
+        .{ .value = "   ", .source = "<secret:env:MOX_TEST_TOKEN>\n/nonexistent/plain-target\n", .shown = "/nonexistent/plain-target" },
+        // A value the target's trim, or its own lines, cut short, beside
+        // another value found on the same line.
+        .{ .value = " ab", .source = "<secret:env:MOX_TEST_TOKEN>/<secret:env:MOX_TEST_TOKEN>\n", .shown = red },
+        .{ .value = "tok\n", .value2 = "dirname1", .source = "/nonexistent/<secret:env:MOX_TEST_TOKEN2>/<secret:env:MOX_TEST_TOKEN>\n", .shown = red },
+        .{ .value = "  ab", .value2 = "longsecretvalue", .source = "<secret:env:MOX_TEST_TOKEN>/<secret:env:MOX_TEST_TOKEN2>\n", .shown = red },
+        .{ .value = "  ab\ncd", .value2 = "longvalue9", .source = "<secret:env:MOX_TEST_TOKEN>/<secret:env:MOX_TEST_TOKEN2>\n", .shown = red ++ "\n" ++ red },
+        // A short value amid literal text, on its own line and on a line
+        // no secret composed.
+        .{ .value = "a", .source = "/var/<secret:env:MOX_TEST_TOKEN>\n/plain/a\n", .shown = red ++ "\n" ++ red },
+    };
+    for (cases) |c| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const h = try testutil.setup(a, io, &tmp, .{ .create_repo_src = true, .extra_env = &.{
+            .{ .name = "MOX_TEST_TOKEN", .value = c.value },
+            .{ .name = "MOX_TEST_TOKEN2", .value = c.value2 },
+        } });
+        try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/lnk", .data = c.source });
+        try tmp.dir.createDirPath(io, "repo/.mox");
+        try tmp.dir.writeFile(io, .{ .sub_path = "repo/.mox/attributes.toml", .data = "[\"lnk\"]\nsymlink = true\n" });
+
+        const d = try h.run(&.{ "mox", "diff" });
+        try std.testing.expectEqual(@as(u8, 0), d.rc);
+        const new_side = try std.mem.replaceOwned(u8, a, c.shown, "\n", "\n+");
+        try std.testing.expect(std.mem.indexOf(u8, d.out, try std.mem.concat(a, u8, &.{ "\n+symlink -> ", new_side, "\n" })) != null);
+
+        const r = try h.run(&.{ "mox", "apply" });
+        try std.testing.expectEqual(@as(u8, 0), r.rc);
+        try std.testing.expect(std.mem.indexOf(u8, r.out, try std.mem.concat(a, u8, &.{ try tilde(a, "  symlinked ~/lnk -> "), c.shown, "\n" })) != null);
+        for ([_][]const u8{ c.value, c.value2 }) |v| {
+            var it = std.mem.splitScalar(u8, v, '\n');
+            while (it.next()) |l| {
+                const t = std.mem.trim(u8, l, " ");
+                if (t.len >= 8) try std.testing.expect(std.mem.indexOf(u8, r.out, t) == null);
+            }
+        }
+    }
+}
+
+test "apply symlink: a value another file resolved is masked in a link target no secret composed" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest; // no symlinks
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const red = mox.provenance.map.secret_redaction;
+    const h = try testutil.setup(a, io, &tmp, .{ .create_repo_src = true, .extra_env = &.{.{ .name = "MOX_TEST_TOKEN", .value = "LINKSECRET77" }} });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/a.cfg", .data = "token=<secret:env:MOX_TEST_TOKEN>\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/lnk", .data = "/nonexistent/LINKSECRET77/x\n" });
+    try tmp.dir.createDirPath(io, "repo/.mox");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.mox/attributes.toml", .data = "[\"lnk\"]\nsymlink = true\n" });
+
+    const r = try h.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    try std.testing.expect(std.mem.indexOf(u8, r.out, try tilde(a, "  symlinked ~/lnk -> /nonexistent/" ++ red ++ "/x\n")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.out, "LINKSECRET77") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r.err, "LINKSECRET77") == null);
+    try expectLinkTarget(io, a, try h.liveOf("lnk"), "/nonexistent/LINKSECRET77/x");
+}
+
 // Partial ownership: a file with an `own` declaration is patched per
 // key-path; everything outside the declared paths belongs to the program
 // that also writes the file.

@@ -168,6 +168,34 @@ pub fn hasSecret(segments: []const Segment) bool {
     return false;
 }
 
+/// What a link target drops from each edge of its source's composed bytes.
+pub const link_trim = " \t\r\n";
+
+/// A symlink's target and the provenance of its lines.
+pub const Link = struct {
+    target: []const u8,
+    segments: []const Segment,
+};
+
+/// The link a symlink source's composed `bytes`, of provenance `segments`,
+/// names: the bytes trimmed of `link_trim`, and the segments of the lines
+/// it keeps, numbered from its first line. A segment wholly in the trimmed
+/// bytes is not the target's.
+pub fn linkTarget(arena: std.mem.Allocator, bytes: []const u8, segments: []const Segment) !Link {
+    const target = std.mem.trim(u8, bytes, link_trim);
+    const lead = bytes.len - std.mem.trimStart(u8, bytes, link_trim).len;
+    const first = std.mem.count(u8, bytes[0..lead], "\n");
+    const end = first + lineCount(target);
+    var kept: std.ArrayList(Segment) = .empty;
+    for (segments) |s| {
+        const lo = @max(@as(usize, s.out_start), first);
+        const hi = @min(@as(usize, s.out_start) + s.out_len, end);
+        if (lo >= hi) continue;
+        try kept.append(arena, .{ .out_start = @intCast(lo - first), .out_len = @intCast(hi - lo), .origin = s.origin });
+    }
+    return .{ .target = target, .segments = kept.items };
+}
+
 /// What a secret's bytes are replaced with wherever mox shows or keeps a
 /// line that held one.
 pub const secret_redaction = "<mox:redacted-secret>";
@@ -405,6 +433,33 @@ test "truncateTo: trims trailing overflow, splitting a segment when needed" {
     // Target at or above the total is a no-op (never grows).
     truncateTo(&list, 9);
     try testing.expectEqual(@as(u32, 2), list.items[0].out_len);
+}
+
+test "linkTarget: the target's segments are numbered from its first line, and one wholly in trimmed bytes is dropped" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const segs = [_]Segment{
+        .{ .out_start = 0, .out_len = 1, .origin = .secret },
+        .{ .out_start = 1, .out_len = 1, .origin = .{ .base = .{ .line = 2 } } },
+        .{ .out_start = 2, .out_len = 2, .origin = .secret },
+        .{ .out_start = 4, .out_len = 1, .origin = .{ .base = .{ .line = 5 } } },
+    };
+    const link = try linkTarget(a, "   \n\n  /a/q1\nq2/x \n\n", &segs);
+    try testing.expectEqualStrings("/a/q1\nq2/x", link.target);
+    try testing.expectEqual(@as(usize, 1), link.segments.len);
+    try testing.expectEqual(@as(u32, 0), link.segments[0].out_start);
+    try testing.expectEqual(@as(u32, 2), link.segments[0].out_len);
+    try testing.expect(link.segments[0].origin == .secret);
+
+    const trimmed_secret = [_]Segment{
+        .{ .out_start = 0, .out_len = 1, .origin = .secret },
+        .{ .out_start = 1, .out_len = 1, .origin = .{ .base = .{ .line = 2 } } },
+    };
+    const plain = try linkTarget(a, "   \n/x\n", &trimmed_secret);
+    try testing.expectEqualStrings("/x", plain.target);
+    try testing.expect(!hasSecret(plain.segments));
+    try testing.expectEqual(@as(usize, 0), (try linkTarget(a, " \n\t\n", &trimmed_secret)).segments.len);
 }
 
 test "serialize/deserialize round-trip preserves every origin kind" {

@@ -84,6 +84,20 @@ pub fn writtenForms(arena: std.mem.Allocator, values: []const []const u8) !Forms
     return .{ .text = text, .lines = lines };
 }
 
+/// The forms of `values`, secret values a run resolved: `writtenForms`, and
+/// each value with the whitespace at its edges trimmed, as a link target
+/// trims it, from `min_fragment` bytes like a line of a value of several
+/// lines.
+pub fn resolvedForms(arena: std.mem.Allocator, values: []const []const u8) !Forms {
+    var all: std.ArrayList([]const u8) = .empty;
+    try all.appendSlice(arena, values);
+    for (values) |v| {
+        const t = std.mem.trim(u8, v, map.link_trim);
+        if (t.len >= min_fragment and t.len < v.len) try all.append(arena, t);
+    }
+    return writtenForms(arena, all.items);
+}
+
 /// The whole forms of `v`: as written, JSON-escaped, TOML- and YAML-quoted.
 fn formsOf(arena: std.mem.Allocator, v: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
@@ -276,6 +290,50 @@ pub fn secretSpans(
         i = j;
     }
     return out;
+}
+
+/// The forms `values`, secret values a run resolved, fill a link target's
+/// secret line in, at any length: each value as written, trimmed of
+/// `map.link_trim` at its start, its end and both, and each line of a
+/// value of several lines. A value on such a line is cut only by the
+/// target's trim and its line breaks, so a span found there leaves none of
+/// its bytes beside it in clear.
+pub fn secretLineForms(arena: std.mem.Allocator, values: []const []const u8) !Forms {
+    var set: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (values) |v| {
+        for ([_][]const u8{ v, std.mem.trimStart(u8, v, map.link_trim), std.mem.trimEnd(u8, v, map.link_trim), std.mem.trim(u8, v, map.link_trim) }) |f|
+            if (f.len > 0) try set.put(arena, f, {});
+        if (std.mem.indexOfScalar(u8, v, '\n') == null) continue;
+        var it = std.mem.splitScalar(u8, v, '\n');
+        while (it.next()) |l| if (l.len > 0) try set.put(arena, l, {});
+    }
+    return .{ .text = try arena.dupe([]const u8, set.keys()) };
+}
+
+/// `target`, a link's target whose lines have provenance `segments`
+/// (`map.linkTarget`), as mox prints it with `values` resolved: a secret
+/// line masked where `secretSpans` finds a form of `secretLineForms` in
+/// it, or whole where it finds none, and every form of `resolvedForms`
+/// masked on every line. A line with a masked run shorter than
+/// `min_fragment` bytes is masked whole: a short run amid the text around
+/// it gives the value away by its place.
+pub fn linkShown(arena: std.mem.Allocator, target: []const u8, segments: []const map.Segment, values: []const []const u8) ![]const u8 {
+    const forms = try resolvedForms(arena, values);
+    const lines = try splitLines(arena, target);
+    const secret = try secretSpans(arena, lines, segments, try secretLineForms(arena, values));
+    var out: std.ArrayList(u8) = .empty;
+    for (lines, secret, 0..) |l, found, i| {
+        if (i > 0) try out.append(arena, '\n');
+        var spans: std.ArrayList(Span) = .empty;
+        if (found) |sp| try spans.appendSlice(arena, sp);
+        try formSpans(arena, l, forms, &spans);
+        const runs = merge(spans.items);
+        const short = for (runs) |r| {
+            if (r.end > r.start and r.end - r.start < min_fragment) break true;
+        } else false;
+        try out.appendSlice(arena, if (short) map.secret_redaction else try mask(arena, l, runs, map.secret_redaction));
+    }
+    return out.items;
 }
 
 /// `spans` sorted and with overlapping or touching ones joined, in place.
@@ -1066,6 +1124,58 @@ test "writtenForms: the raw, JSON, TOML and YAML forms, the outer lines of a for
     try testing.expectEqual(@as(usize, 0), spans.items.len);
     try formSpans(a, "f() {", forms, &spans);
     try testing.expectEqual(@as(usize, 0), spans.items.len);
+}
+
+test "resolvedForms: a value trimmed of the whitespace at its edges is a form from min_fragment bytes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const values = [_][]const u8{ "  edge-value\n", " short " };
+    var spans: std.ArrayList(Span) = .empty;
+    try formSpans(a, "/x/edge-value/y", try writtenForms(a, &values), &spans);
+    try testing.expectEqual(@as(usize, 0), spans.items.len);
+    const forms = try resolvedForms(a, &values);
+    try formSpans(a, "/x/edge-value/y", forms, &spans);
+    try testing.expect(spans.items.len > 0);
+    spans.clearRetainingCapacity();
+    try formSpans(a, "/x/short/y", forms, &spans);
+    try testing.expectEqual(@as(usize, 0), spans.items.len);
+}
+
+test "linkShown: a secret line is masked wherever a value is on it, a value of min_fragment bytes on any line, and a line whole where a masked run is shorter" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const red = map.secret_redaction;
+    const segs = [_]map.Segment{
+        .{ .out_start = 0, .out_len = 2, .origin = .secret },
+        .{ .out_start = 2, .out_len = 1, .origin = .{ .base = .{ .line = 3 } } },
+    };
+    try testing.expectEqualStrings(red ++ "\n" ++ red ++ "\n/b/" ++ red, try linkShown(a, "/a/q1\nq2/x\n/b/LITERAL-VALUE", &segs, &.{ "q1\nq2", "LITERAL-VALUE" }));
+    try testing.expectEqualStrings("/a/" ++ red ++ "\n" ++ red ++ "/x", try linkShown(a, "/a/alpha-secret\nbravo-secret/x", &segs, &.{"alpha-secret\nbravo-secret"}));
+    const first_only = [_]map.Segment{.{ .out_start = 0, .out_len = 1, .origin = .secret }};
+    try testing.expectEqualStrings(red ++ "\n/plain", try linkShown(a, "/a/unknown\n/plain", &first_only, &.{"q1\nq2"}));
+    try testing.expectEqualStrings("/a/plain", try linkShown(a, "/a/plain", &.{}, &.{"q1\nq2"}));
+    // A value the target's trim cut short, beside one found on its line.
+    try testing.expectEqualStrings(red, try linkShown(a, "ab/longsecretvalue", &first_only, &.{ "  ab", "longsecretvalue" }));
+    try testing.expectEqualStrings(red, try linkShown(a, "/n/dirname1/tok", &first_only, &.{ "tok\n", "dirname1" }));
+    try testing.expectEqualStrings(red, try linkShown(a, "/var/a", &first_only, &.{" a"}));
+    try testing.expectEqualStrings(red, try linkShown(a, "/var/a", &.{}, &.{"a"}));
+    // A value trimmed short on a line no secret composed is not a form.
+    try testing.expectEqualStrings("ab/x", try linkShown(a, "ab/x", &.{}, &.{"  ab"}));
+}
+
+test "secretLineForms: each value, trimmed at its start, its end and both, and each line of a value of several lines, at any length" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const forms = try secretLineForms(a, &.{ " ab\ncd ", "x" });
+    for ([_][]const u8{ " ab\ncd ", "ab\ncd ", " ab\ncd", "ab\ncd", " ab", "cd ", "x" }) |want| {
+        var found = false;
+        for (forms.text) |f| found = found or std.mem.eql(u8, f, want);
+        try testing.expect(found);
+    }
+    try testing.expectEqual(@as(usize, 7), forms.text.len);
 }
 
 test "outlineOf: a value only another file wrote makes no slot" {
