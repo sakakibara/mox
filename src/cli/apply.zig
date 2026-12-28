@@ -561,7 +561,8 @@ fn applyPass(
                 // by the same drift + snapshot guard regular files get.
                 const site = mox.apply.applied.inspectSymSite(ctx.io, ctx.alloc, file.live_path);
                 const recorded_target = st.readSymlink(file.live_path);
-                const disposition = mox.apply.drift.symlinkDisposition(site, recorded_target, target);
+                const written = try mox.apply.removable.writtenFile(ctx.alloc, ctx.io, st, context.paths.home, file.live_path);
+                const disposition = mox.apply.drift.symlinkDisposition(site, recorded_target, target, written != null);
 
                 if (disposition == .unchanged) {
                     counts.unchanged += 1;
@@ -571,12 +572,19 @@ fn applyPass(
                 }
                 if (disposition == .drift and !force) {
                     counts.drift += 1;
-                    if (mox.apply.drift.symlink(file.live_path, site, recorded_target, target)) |u| try units.append(ctx.alloc, u);
+                    if (mox.apply.drift.symlink(file.live_path, site, recorded_target, target, written != null)) |u| try units.append(ctx.alloc, u);
                     continue;
                 }
                 if (dry_run) {
                     counts.ok += 1;
-                    try ctx.out.print("  would symlink {s} -> {s}\n", .{ shown, target });
+                    if (written != null) {
+                        try ctx.out.print("  would replace the file mox wrote at {s} with a symlink -> {s}\n", .{ shown, target });
+                    } else try ctx.out.print("  would symlink {s} -> {s}\n", .{ shown, target });
+                    if (site == .other) {
+                        const live = written orelse snapshotContentForSite(ctx.io, ctx.alloc, file.live_path, site);
+                        if (try st.droppedOf(file.live_path, try st.copyOf(file.live_path, live), .link)) |x|
+                            try state_cli.printDropped(ctx.out, display.of(file.live_path, context.paths.home), x, true);
+                    }
                     continue;
                 }
                 if (site == .directory) {
@@ -585,7 +593,7 @@ fn applyPass(
                     // fifo/socket/device, or an unreadable entry) refuses the
                     // replace with nothing touched, rather than destroying a
                     // tree `mox rollback` could only partially restore.
-                    if (!try replaceLive(ctx, st, file.live_path, shown, .tree, null, &counts, &snapshotted)) continue;
+                    if (!try replaceLive(ctx, st, file.live_path, shown, .tree, .{}, &counts, &snapshotted)) continue;
                     if (std.fs.path.dirname(file.live_path)) |parent| {
                         std.Io.Dir.cwd().createDirPath(ctx.io, parent) catch {};
                     }
@@ -604,11 +612,13 @@ fn applyPass(
                 if (disposition != .fresh_write and site != .absent) {
                     // A live symlink is snapshotted AS a symlink so rollback
                     // restores a link, not a file holding the target text.
-                    const snap: mox.apply.live_remove.Snap = switch (site) {
-                        .symlink => |old_target| .{ .link = old_target },
-                        else => .{ .file = snapshotContentForSite(ctx.io, ctx.alloc, file.live_path, site) },
+                    // The file mox wrote is replaced only while it still
+                    // holds the bytes judged unedited.
+                    const snap: mox.apply.live_remove.Snap, const expect: ?[]const u8 = if (written) |judged| .{ .{ .file = judged }, judged } else switch (site) {
+                        .symlink => |old_target| .{ .{ .link = old_target }, null },
+                        else => .{ .{ .file = snapshotContentForSite(ctx.io, ctx.alloc, file.live_path, site) }, null },
                     };
-                    if (!try replaceLive(ctx, st, file.live_path, shown, snap, null, &counts, &snapshotted)) continue;
+                    if (!try replaceLive(ctx, st, file.live_path, shown, snap, .{ .expect = expect, .next = .link }, &counts, &snapshotted)) continue;
                 }
 
                 if (std.fs.path.dirname(file.live_path)) |parent| {
@@ -621,7 +631,9 @@ fn applyPass(
                 };
                 try st.recordSymlink(file.live_path, target, file.source_base_path);
                 counts.ok += 1;
-                try ctx.out.print("  symlinked {s} -> {s}\n", .{ shown, target });
+                if (written != null) {
+                    try ctx.out.print("  replaced the file mox wrote at {s} with a symlink -> {s}\n", .{ shown, target });
+                } else try ctx.out.print("  symlinked {s} -> {s}\n", .{ shown, target });
             } else if (file.own_paths.len > 0) {
                 if (!try dropPlantedLink(ctx, st, file.live_path, dry_run, force, &units, &counts, &snapshotted)) continue;
                 try applyPartialFile(ctx, st, .{
@@ -1998,7 +2010,7 @@ fn omitFile(
 
     // Snapshot the prior content (secrets masked) before removing, and
     // refuse if the snapshot cannot be taken -- symmetric with an overwrite.
-    if (!try replaceLive(ctx, st, live_path, shown, .{ .file = live.? }, live, counts, snapshotted)) return;
+    if (!try replaceLive(ctx, st, live_path, shown, .{ .file = live.? }, .{ .expect = live }, counts, snapshotted)) return;
     try st.forgetWholeFile(live_path);
     counts.removed += 1;
     try ctx.out.print("  removed {s} (composes to nothing)\n", .{shown});
@@ -2131,12 +2143,19 @@ pub fn mergePrivate(ctx: *app.Ctx, cmd: []const u8, base_tree: mox.source.tree.M
     };
 }
 
+/// What `replaceLive` hands `live_remove` about the path it clears, as
+/// `live_remove.Ctx` reads them.
+const Clearing = struct {
+    expect: ?[]const u8 = null,
+    next: mox.state.Next = .gone,
+};
+
 /// Clear `live_path` through `live_remove` before mox writes something of
 /// another kind there. False after reporting why it could not be cleared:
 /// that file is skipped or failed, and the run goes on.
-fn replaceLive(ctx: *app.Ctx, st: *State, live_path: []const u8, shown: []const u8, snap: mox.apply.live_remove.Snap, expect: ?[]const u8, counts: *Counts, snapshotted: *bool) !bool {
+fn replaceLive(ctx: *app.Ctx, st: *State, live_path: []const u8, shown: []const u8, snap: mox.apply.live_remove.Snap, how: Clearing, counts: *Counts, snapshotted: *bool) !bool {
     const context = ctx.context.?;
-    switch (mox.apply.live_remove.remove(ctx.alloc, ctx.io, .{ .home = context.paths.home, .st = st, .expect = expect }, live_path, snap)) {
+    switch (mox.apply.live_remove.remove(ctx.alloc, ctx.io, .{ .home = context.paths.home, .st = st, .expect = how.expect, .next = how.next }, live_path, snap)) {
         .removed => {
             snapshotted.* = true;
             return true;
@@ -2185,7 +2204,7 @@ fn dropPlantedLink(ctx: *app.Ctx, st: *State, live_path: []const u8, dry_run: bo
             try ctx.out.print("  would replace the symlink rollback put back at {s} with a file\n", .{shown});
             return false;
         }
-        if (!try replaceLive(ctx, st, live_path, shown, .{ .link = target }, null, counts, snapshotted)) return false;
+        if (!try replaceLive(ctx, st, live_path, shown, .{ .link = target }, .{}, counts, snapshotted)) return false;
         try st.forget(live_path);
         try ctx.out.print("  replaced the symlink rollback put back at {s} with a file\n", .{shown});
         return true;
@@ -2198,7 +2217,7 @@ fn dropPlantedLink(ctx: *app.Ctx, st: *State, live_path: []const u8, dry_run: bo
                 try ctx.out.print("  would replace the symlink mox planted at {s} with a file\n", .{shown});
                 return false;
             }
-            if (!try replaceLive(ctx, st, live_path, shown, .{ .link = found.link }, null, counts, snapshotted)) return false;
+            if (!try replaceLive(ctx, st, live_path, shown, .{ .link = found.link }, .{}, counts, snapshotted)) return false;
             try st.forget(live_path);
             try ctx.out.print("  replaced the symlink mox planted at {s} with a file\n", .{shown});
             return true;
@@ -2289,7 +2308,7 @@ fn removeStale(ctx: *app.Ctx, st: *State, c: mox.apply.stale.Candidate, in: Stal
         .link => |target| .{ .{ .link = target }, null },
         .file => |live| .{ .{ .file = live }, live },
     };
-    if (!try replaceLive(ctx, st, c.live_path, shown, snap, expect, counts, snapshotted)) return;
+    if (!try replaceLive(ctx, st, c.live_path, shown, snap, .{ .expect = expect }, counts, snapshotted)) return;
     try forgetAll(st, c.live_path);
     counts.removed += 1;
     try ctx.out.print("  removed {s} (no longer managed)\n", .{shown});

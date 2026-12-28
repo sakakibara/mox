@@ -17,6 +17,25 @@ All notable changes to mox are documented here. The format follows
   reports one, the failing item, such as
   `(compose failed: UnknownMachineField: machine.nosuch)`; it named only
   the path.
+- A file `mox apply` wrote whose source then became a symlink
+  (`symlink = true` in `.mox/attributes.toml`) is replaced by the link,
+  snapshot first, while it still holds what mox wrote; `mox status`
+  reports it `OUTDATED` and `apply --dry-run` as a write. It was
+  `DRIFT`, left in place until `apply --overwrite`. As with any removal,
+  the snapshot of a file mox wrote a secret into keeps it masked, so
+  rollback leaves its secrets to be filled in by hand.
+- `apply --dry-run` names what the snapshot would leave out of a file
+  mox wrote a secret into when it replaces that file with a symlink, as
+  it does for an overwrite; it said nothing. When the copy leaves no
+  line out, that line, the run's, and the one `mox rollback` prints when
+  it puts a link back over such a file end `rollback cannot fill them,
+  since a symlink, not a file, is left here`; the run and rollback said
+  no file was left there.
+- The drift report names a file, directory or special file where a
+  symlink belongs `not a symlink` (`overwrite: replace with the link`)
+  and offers only `mox apply --overwrite <path>` for it. It read
+  `symlink target differs` and offered `mox commit <path>`, which keeps
+  nothing there.
 
 ## [0.15.1] - 2026-12-20
 

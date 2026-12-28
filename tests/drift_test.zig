@@ -350,7 +350,7 @@ test "kind matrix: symlink over a directory -- --overwrite backs it up, replaces
 
     const r = try c.run(&.{ "mox", "apply" });
     try std.testing.expectEqual(@as(u8, 1), r.rc);
-    try std.testing.expect(std.mem.indexOf(u8, r.out, "symlink target") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.out, "not a symlink") != null);
 
     // --overwrite snapshots the directory, deletes it, and plants the link.
     const forced = try c.run(&.{ "mox", "apply", "--overwrite", live });

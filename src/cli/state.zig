@@ -119,6 +119,7 @@ pub fn printDropped(out: *std.Io.Writer, shown: anytype, x: state.draft.Dropped,
         .yes => "; rollback fills them from the file it replaces\n",
         .no => "; rollback cannot fill them, since the file left here does not hold the same secret lines\n",
         .gone => "; rollback cannot fill them, since no file is left here to fill them from\n",
+        .link => "; rollback cannot fill them, since a symlink, not a file, is left here\n",
         .unrecorded => "; rollback cannot fill them, since mox keeps no outline of the file left here\n",
         .unknown => "; rollback fills them only from a file mox last wrote that holds the same secret lines\n",
     });

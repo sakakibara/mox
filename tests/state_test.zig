@@ -2282,6 +2282,62 @@ test "apply: a copy of a file whose provenance has no outline, or none at all, k
     try std.testing.expect(!try stateHolds(h, "NEWPASSWORD"));
 }
 
+test "apply: an unedited file mox wrote a secret into, replaced by a symlink, is kept masked, and the dry run and the run say a symlink is left" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try setupEnv(a, io, &tmp, &.{.{ .name = "MOX_TEST_TOKEN", .value = "LINKEDSECRET" }});
+    try writeRepo(io, &tmp, "repo/src/.cfg", "a\ntok=<secret:env:MOX_TEST_TOKEN>\nz\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try writeRepo(io, &tmp, "repo/src/.cfg", try std.fs.path.join(a, &.{ h.root, "elsewhere" }));
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\".cfg\"]\nsymlink = true\n");
+    const why = " in the snapshot, since each may hold a secret mox wrote: the value in 1 secret slot(s); rollback cannot fill them, since a symlink, not a file, is left here\n";
+
+    const dry = try h.run(&.{ "mox", "apply", "--dry-run" });
+    try std.testing.expectEqual(@as(u8, 0), dry.rc);
+    try std.testing.expect(contains(dry.out, ".cfg: would not keep" ++ why));
+    const r = try h.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    try std.testing.expect(contains(r.out, ".cfg: not kept" ++ why));
+    const kind = (try Io.Dir.cwd().statFile(io, try h.liveOf(".cfg"), .{ .follow_symlinks = false })).kind;
+    try std.testing.expect(kind == .sym_link);
+    try std.testing.expect(!try stateHolds(h, "LINKEDSECRET"));
+    try std.testing.expect(try stateHolds(h, "a\ntok=" ++ redacted_secret ++ "\nz\n"));
+
+    const rb = try h.run(&.{ "mox", "rollback" });
+    try std.testing.expectEqual(@as(u8, 1), rb.rc);
+    try std.testing.expect(contains(rb.err, "a symlink is there to fill it from"));
+}
+
+test "rollback: a planted link it puts back over a file mox wrote a secret into keeps that file masked, and says a symlink, not a file, is left" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try setupEnv(a, io, &tmp, &.{.{ .name = "MOX_TEST_TOKEN", .value = "RESTOREDSECRET" }});
+    try writeRepo(io, &tmp, "repo/src/.cfg", try std.fs.path.join(a, &.{ h.root, "elsewhere" }));
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\".cfg\"]\nsymlink = true\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try writeRepo(io, &tmp, "repo/src/.cfg", "a\ntok=<secret:env:MOX_TEST_TOKEN>\nz\n");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+
+    const rb = try h.run(&.{ "mox", "rollback" });
+    try std.testing.expectEqual(@as(u8, 0), rb.rc);
+    try std.testing.expect(contains(rb.out, ".cfg: not kept in the snapshot, since each may hold a secret mox wrote: the value in 1 secret slot(s); rollback cannot fill them, since a symlink, not a file, is left here\n"));
+    const kind = (try Io.Dir.cwd().statFile(io, try h.liveOf(".cfg"), .{ .follow_symlinks = false })).kind;
+    try std.testing.expect(kind == .sym_link);
+    try std.testing.expect(!try stateHolds(h, "RESTOREDSECRET"));
+    try std.testing.expect(try stateHolds(h, "a\ntok=" ++ redacted_secret ++ "\nz\n"));
+}
+
 test "remove --purge: an unedited file mox wrote a secret into is kept masked, the run says rollback cannot fill it, and rollback refuses it" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2728,7 +2784,7 @@ test "apply: a file mox wrote a secret into, replaced by a symlink, is kept mask
     try std.testing.expectEqual(@as(u8, 0), r.rc);
     try std.testing.expect(!try stateHolds(h, "LINKEDSECRET"));
     try std.testing.expect(try stateHolds(h, "a\ntok=" ++ redacted_secret ++ "\n"));
-    try std.testing.expect(contains(r.out, ".cfg: not kept in the snapshot, since each may hold a secret mox wrote: the value in 1 secret slot(s); rollback cannot fill them, since no file is left here to fill them from\n"));
+    try std.testing.expect(contains(r.out, ".cfg: not kept in the snapshot, since each may hold a secret mox wrote: the value in 1 secret slot(s); rollback cannot fill them, since a symlink, not a file, is left here\n"));
 }
 
 test "apply: a directory holding a file mox wrote a secret into, replaced by a symlink, keeps that file masked, and rollback restores the rest and refuses it with nothing to fill from" {

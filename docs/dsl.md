@@ -806,7 +806,16 @@ When a target changes kind -- partial to symlink, whole file to symlink,
 and back -- apply drops the records of the old kind. A target that was a
 symlink mox planted and is now a file has that link replaced by a regular
 file first, so the file the old link pointed at is never written; a link
-the user made at a partially owned target is patched through.
+the user made at a partially owned target is patched through. A target
+that was a whole file mox wrote and is now a symlink has that file
+replaced by the link, snapshot first, while it still holds exactly what
+mox wrote; as with any removal, the snapshot of a file mox wrote a secret
+into keeps it masked, so rollback leaves its secrets for you to fill in
+by hand (see `mox snapshot` in commands.md). Anything else where the link
+belongs -- that file edited, a partially owned file, a file mox never
+wrote, a directory or a special file -- is drift: `mox apply --overwrite
+<path>` replaces it, snapshot first, and `mox commit` cannot keep it,
+since it holds no link target.
 
 A partially owned target's live file is read in the target's format and
 dialect: a live file that does not parse is refused, since mox cannot patch
