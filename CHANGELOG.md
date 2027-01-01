@@ -366,8 +366,8 @@ All notable changes to mox are documented here. The format follows
 - A run refused for the lock says `lock held by <pid> (<command>); wait`:
   removing the file frees nothing, since the lock is the kernel's.
 - A state a newer mox wrote is refused by every command that touches the
-  state: `mox: state written by a newer mox (v<n>); upgrade mox to use
-  <dir>`.
+  state:
+  `mox: state written by a newer mox (v<n>); upgrade mox to use <dir>`.
 - A command that only reads the state (`status`, `diff`, `mox snapshot`,
   `export`, `doctor`) can now be refused, with exit 2, when `readers.lock`
   cannot be opened, naming the file and what to do.
@@ -614,7 +614,7 @@ All notable changes to mox are documented here. The format follows
   managed whole with a secret keeps that whole file's masked copy, and a
   partially owned file's copy is masked at its owned secret paths as before.
   When a copy leaves something out, the run names the file and the counts
-  ("<path>: not kept in the snapshot, since each may hold a secret mox
+  ("`<path>`: not kept in the snapshot, since each may hold a secret mox
   wrote: N line(s) and the value in M secret slot(s); ..."), including
   whether rollback can fill them from what the run leaves, and `apply
   --dry-run` says so first ("would not keep") for a file apply overwrites.
