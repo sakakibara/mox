@@ -3039,13 +3039,14 @@ EOF
 # asks whether to lift the lock or skip the update, exits 4, and installs
 # none of the batch -- while one installed and locked at its newest lets the
 # batch land. The search table reads `il` for both; only `zypper
-# list-updates --all` tells them apart. The image's own pending updates
-# supply the package, or `down` names one to step back a build so that there
-# is one; a lock on a package with none pending (bash) must not be refused.
+# list-updates --all` tells them apart. The case makes its own pending
+# update -- two builds of an empty package, the older installed and the
+# newer in a repository of its own -- since an image may hold none (a rolling
+# image built after its repositories last moved, or a stable release); a lock
+# on a package with none pending (bash) must not be refused.
 run_zypper_installed_lock_case() {
   image="$1"
   pkg="$2"
-  down="${3:-}"
   backend="zypper installed-lock"
 
   case_dir="$(mktemp -d "$work/zypper-installed-lock.XXXXXX")"
@@ -3059,21 +3060,24 @@ run_zypper_installed_lock_case() {
       set -e
       export MOX_REPO=/w/repo MOX_STATE_DIR=/w/state HOME=/root
       pkg="$1"
-      down="${2:-}"
       rpm -q "$pkg" >/dev/null 2>&1 && { echo "the image ships $pkg; the case cannot run"; exit 1; }
       zypper --non-interactive refresh >/dev/null 2>&1 || true
-      # A stable release ships what its repositories already hold, so nothing
-      # on it has an update pending: `down` names a package to step back one
-      # build, which gives the lock something to stop.
-      if [ -n "$down" ]; then
-        zypper --non-interactive install --oldpackage --allow-downgrade "$down<$(rpm -q --qf "%{VERSION}-%{RELEASE}" "$down")" >/dev/null 2>&1 || true
-      fi
+      zypper --non-interactive install rpm-build createrepo_c >/dev/null
+      name=mox-lock-probe
+      mkdir -p /tmp/probe/SPECS /tmp/probe/repo
+      for v in 1 2; do
+        printf "Name: %s\nVersion: %s\nRelease: 1\nSummary: probe\nLicense: MIT\nBuildArch: noarch\n%%description\nprobe\n%%files\n" "$name" "$v" > /tmp/probe/SPECS/probe.spec
+        rpmbuild --quiet --define "_topdir /tmp/probe" -bb /tmp/probe/SPECS/probe.spec >/dev/null
+      done
+      rpm -i "/tmp/probe/RPMS/noarch/$name-1-1.noarch.rpm"
+      cp "/tmp/probe/RPMS/noarch/$name-2-1.noarch.rpm" /tmp/probe/repo/
+      createrepo_c --quiet /tmp/probe/repo >/dev/null
+      zypper --non-interactive addrepo --no-gpgcheck /tmp/probe/repo probe >/dev/null
+      zypper --non-interactive refresh probe >/dev/null
       # A warning about a repository is not a row of the table, and Leap
       # writes one to stdout.
       LC_ALL=C zypper --non-interactive --quiet --no-color list-updates --all 2>/dev/null | grep -v "^Warning:" | grep -v "^$" > /tmp/lu.txt || true
-      # The image ships no awk: the third row of the table, third column.
-      name=$(sed -n 3p /tmp/lu.txt | cut -d "|" -f 3 | tr -d " ")
-      [ -n "$name" ] || { echo "pending=none"; exit 0; }
+      grep -q "| $name " /tmp/lu.txt || { echo "zypper lists no update for $name; the case cannot run"; cat /tmp/lu.txt; exit 1; }
       grep -q "| bash " /tmp/lu.txt && { echo "bash has an update pending here; the case cannot run"; exit 1; }
       printf "backend = \"zypper\"\n\n[[packages]]\nname = \"%s\"\n\n[[packages]]\nname = \"bash\"\n\n[[packages]]\nname = \"%s\"\n" "$name" "$pkg" > /w/repo/data/packages/zypper.toml
       zypper addlock "$name" >/dev/null
@@ -3087,15 +3091,11 @@ run_zypper_installed_lock_case() {
       echo "apply-exit=$rc"
       echo "landed-pkg=$(rpm -q "$pkg" >/dev/null 2>&1 && echo 1 || echo 0)"
       echo "locks-kept=$(zypper ll | grep -c "$name\|bash" || true)"
-    ' sh "$pkg" "$down" >"$out" 2>&1; then
+    ' sh "$pkg" >"$out" 2>&1; then
     no "$backend ($image): container run failed" "$(tail -3 "$out")"
     return
   fi
 
-  if grep -q "^pending=none" "$out"; then
-    skip "$backend ($image): this image has no package with an update pending, so no lock could stop a batch" "$(tail -2 "$out")"
-    return
-  fi
   name="$(sed -n 's/^pending=//p' "$out")"
 
   if grep -q "^status-rows=2" "$out"; then
@@ -4527,9 +4527,8 @@ else
   run_zypper_installed_lock_case opensuse/tumbleweed ripgrep
   # The same case on the older zypper of a stable release, whose
   # `list-updates --all` table is the one this parse reads: 1.14.94 against
-  # Tumbleweed's 1.14.101. Leap ships what its repositories hold, so curl
-  # steps back one build to give the lock an update to stop.
-  run_zypper_installed_lock_case opensuse/leap:15.6 ripgrep curl
+  # Tumbleweed's 1.14.101.
+  run_zypper_installed_lock_case opensuse/leap:15.6 ripgrep
   run_removed_case opensuse/tumbleweed zypper libjq1 jq
   # Arch publishes no arm64 image, so these cases skip on an arm64 host.
   run_case archlinux:latest pacman ripgrep
