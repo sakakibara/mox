@@ -92,6 +92,24 @@ All notable changes to mox are documented here. The format follows
 - `mox apply` names a bad `os=` or `arch=` value once for a file it
   kept off, however often that file's gates spell it; it named the
   value at each spelling.
+- A symlink mox planted whose source now composes to nothing on this
+  machine (for example, its source gained `# mox: when os=linux` and the
+  machine is darwin) is removed by `mox apply`, as such a regular file
+  is: `removed ~/x (composes to nothing)`, snapshot first, so `mox
+  rollback` puts the link back. `mox status` calls it `STALE` and `mox
+  apply --dry-run` says `would remove`. Before, apply skipped the link
+  and left it in place, and status called it `GATED`. A link under a
+  symlinked directory is still left in place. A link re-pointed, or
+  replaced by a file mox can read, since mox planted it is now drift:
+  `mox status` and `mox apply` exit 1 for it, as for any drift, and list
+  it in `--json` and `--porcelain` as `vanished`. Its report row says
+  `no longer composed; re-pointed` or `no longer composed; now a file`,
+  with `overwrite: remove the link` or `remove the file`.
+- `mox status` reports a file mox wrote whose source has since become a
+  symlink that composes to nothing on this machine as apply treats it:
+  `STALE` while it holds what mox wrote, which apply removes, and
+  `DRIFT` once edited, which apply keeps; both exit 1, and the edited
+  one is listed in `--json` and `--porcelain`. It said `GATED`, exit 0.
 
 ## [0.15.1] - 2026-12-20
 

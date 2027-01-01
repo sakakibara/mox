@@ -420,11 +420,17 @@ content only, and its `check` hook (if any) must accept the candidate
 first. Under `--skip-scripts` the hook does not run and a check-bearing
 file is not written.
 
-A file mox previously wrote whose source now composes to nothing (an
-emptied data set, a region gated away) is removed rather than left as a
-stale copy -- snapshot-first, so `mox rollback` recovers it. One edited
-since mox wrote it is not deleted silently: it is reported as drift and
-kept until resolved. See `docs/dsl.md` (Empty output) and `keep-empty`.
+A file mox previously wrote, or a link it planted, whose source now
+composes to nothing (an emptied data set, a region gated away, a head
+`when` false on this machine) is removed rather than left as a stale copy
+(`removed ~/x (composes to nothing)`) -- snapshot-first, so `mox rollback`
+recovers it. One edited since mox wrote it, or a link since re-pointed or
+replaced by a file, is not deleted silently: it is reported as drift and
+kept until resolved; such a link's drift row says what stands there
+(`no longer composed; re-pointed`, `no longer composed; now a file`). A
+directory, a special file, or a file mox cannot read standing where the
+link was is left alone, and so is a link under a symlinked directory.
+See `docs/dsl.md` (Empty output) and `keep-empty`.
 A file whose source left the tree -- deleted, moved by `mox mv`, or
 released by `mox remove` -- converges the same way (see
 [dsl.md](dsl.md#sources-that-leave-the-tree)): an unedited one is removed
@@ -978,11 +984,12 @@ Show each managed file's state: `clean`, `OUTDATED`, `DRIFT`,
 `tool=`/`env=` name asked and whether it resolved) and, when non-empty,
 an `unbound facts:` section listing every discovered fact still
 eligible and unbound, each with its provenance -- its own section, not
-folded into the probe log. `STALE` is a file mox wrote whose source now
-composes to nothing, whose source left the tree, or whose generator left
-the tree (`its generator left the tree`): apply will remove it
-(an edited such file is `DRIFT` instead, kept until resolved), or, for a
-partially owned one, leave it in place, no longer managed. `ERROR`
+folded into the probe log. `STALE` is a file mox wrote, or a link it
+planted, whose source now composes to nothing, whose source left the tree,
+or whose generator left the tree (`its generator left the tree`): apply
+will remove it (an edited such file, or such a link re-pointed or replaced
+by a file, is `DRIFT` instead, kept until resolved), or, for a partially
+owned one, leave it in place, no longer managed. `ERROR`
 includes a file whose layers or output do not parse in its format, with
 the layer and line and a hint, and a file whose `.mox/attributes.toml`
 entry breaks the schema. A partially owned file is
@@ -1369,8 +1376,10 @@ the live path and where its content is (the kept copy, the link's target,
 or the run's id and key for a directory), and exits 1. A run notes which of
 the symlinks it displaced mox had planted. A restored link it notes is
 drift until applied again: `status` reports it `DRIFT`, and only `apply
---overwrite` replaces it, never writing through it; any other restored link
-is left with no record, so a link the user made reads as drift, as before.
+--overwrite` replaces it, never writing through it; where its source
+composes to nothing, it is left in place and reads `GATED`, as a restored
+file there does. Any other restored link is left with no record, so a link
+the user made reads as drift, as before.
 A restored file no longer counts as a link. A directory entry is recreated
 where absent with the modes it recorded, never replacing a live directory,
 and its modes are set after everything inside it is restored. Before

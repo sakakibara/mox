@@ -1944,11 +1944,12 @@ const Counts = struct {
 
 /// Handle a managed file that composed to `null`: it does not materialize on
 /// this machine, because a whole-file gate is off or a directive-bearing
-/// template rendered empty. When mox previously wrote a whole file here,
-/// remove the stale live copy (snapshot-first) so an emptied template leaves
-/// no file behind; a live copy the user changed is drift, reported and kept
-/// unless forced. A path with no whole-file record (a symlink, an owned
-/// partial file, or a file mox never wrote) is left untouched.
+/// template rendered empty. When mox previously wrote a whole file or planted
+/// a link here, remove it (snapshot-first) so an emptied template or a gated
+/// link leaves nothing behind; a live copy the user changed, or a link
+/// re-pointed or replaced by a file, is drift, reported and kept unless
+/// forced. A path with no such record (an owned partial file, or a file mox
+/// never wrote) is left untouched.
 fn omitFile(
     ctx: *app.Ctx,
     st: *State,
@@ -1967,6 +1968,11 @@ fn omitFile(
     // render of an ungated template means "nothing left to write". Only the
     // latter can be kept as an empty file, so only it earns the keep-empty hint.
     const gated = (mox.compose.wholeFileGateAxisExpr(ctx.alloc, ctx.io, file, bindings) catch null) != null;
+
+    // Judged before the reads below, which follow a link.
+    if (try mox.apply.removable.appliedLink(ctx.alloc, ctx.io, st, context.paths.home, live_path)) |verdict| {
+        if (try omitLink(ctx, st, live_path, shown, verdict, force, dry_run, units, counts, snapshotted)) return;
+    }
 
     // Guard the live read, like every other live-read site: a FIFO/socket/
     // device/directory where a managed file was must never be opened (a FIFO
@@ -2028,6 +2034,47 @@ fn omitFile(
     counts.removed += 1;
     try ctx.out.print("  removed {s} (composes to nothing)\n", .{shown});
     if (!gated) try ctx.out.print("    add \"# mox: keep-empty\" to keep it as an empty file\n", .{});
+}
+
+/// `omitFile` where mox last applied a link, as `removable.judge` rules: the
+/// link mox planted is removed, snapshot first, and its record dropped; a
+/// re-pointed link or a file in its place is drift, removed only when
+/// forced; a directory there, or nothing, has the record forgotten. False
+/// when the caller goes on as for a path with no link record.
+fn omitLink(ctx: *app.Ctx, st: *State, live_path: []const u8, shown: []const u8, verdict: mox.apply.removable.Verdict, force: bool, dry_run: bool, units: *std.ArrayList(mox.apply.drift.Unit), counts: *Counts, snapshotted: *bool) !bool {
+    const found: mox.apply.removable.Found = switch (verdict) {
+        .remove => |f| f,
+        .drift => |d| if (force) d.found else {
+            counts.drift += 1;
+            try units.append(ctx.alloc, mox.apply.drift.vanishedLink(live_path, if (d.found == .link) .repointed else .now_file));
+            return true;
+        },
+        .linked_parent => {
+            if (!dry_run) try st.forgetSymlink(live_path);
+            counts.skip += 1;
+            try ctx.out.print("  {s}: {s}\n", .{ shown, mox.apply.parent_link.reason });
+            return true;
+        },
+        .gone, .now_dir => {
+            if (!dry_run) try st.forgetSymlink(live_path);
+            return false;
+        },
+        .refused, .kept, .same_file, .ignored, .leave => return false,
+    };
+    if (dry_run) {
+        counts.removed += 1;
+        try ctx.out.print("  would remove {s} (composes to nothing)\n", .{shown});
+        return true;
+    }
+    const snap: mox.apply.live_remove.Snap, const expect: ?[]const u8 = switch (found) {
+        .link => |target| .{ .{ .link = target }, null },
+        .file => |live| .{ .{ .file = live }, live },
+    };
+    if (!try replaceLive(ctx, st, live_path, shown, snap, .{ .expect = expect }, counts, snapshotted)) return true;
+    try st.forgetSymlink(live_path);
+    counts.removed += 1;
+    try ctx.out.print("  removed {s} (composes to nothing)\n", .{shown});
+    return true;
 }
 
 const StaleInput = struct {

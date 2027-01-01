@@ -33,11 +33,25 @@ pub const Kind = union(enum) {
     /// individual leaf -- a leaf path is not in the managed-file tree, so it
     /// cannot be `--overwrite`-scoped on its own.
     generated_set,
-    /// A file mox wrote whose source now composes to nothing (an emptied
-    /// template): the live copy was edited, so removing it would lose the
-    /// edit. Its resolution REMOVES the file rather than rewriting it -- its
-    /// own kind because overwrite deletes here, it does not write.
-    vanished,
+    /// A path where mox wrote a file or planted a link whose source no
+    /// longer composes it here, and where something other than what mox put
+    /// there now stands, so removing it would lose that. Its resolution
+    /// REMOVES what stands there rather than rewriting it -- its own kind
+    /// because overwrite deletes here, it does not write. The payload names
+    /// what stands there.
+    vanished: Vanished,
+};
+
+/// What stands at a `vanished` unit's path.
+pub const Vanished = enum {
+    /// Whatever stands where mox wrote a file or planted a link, no longer as
+    /// mox left it, for every unit but the two below.
+    edited,
+    /// A link mox planted whose source composes to nothing here, pointing
+    /// elsewhere since.
+    repointed,
+    /// A file where such a link was.
+    now_file,
 };
 
 /// What stands where a drifted managed symlink belongs.
@@ -74,7 +88,7 @@ pub fn overwriteScope(kind: Kind) []const u8 {
             .not_link => "replace with the link",
         },
         .generated_set => "regenerate the set",
-        .vanished => "remove the file",
+        .vanished => |v| if (v == .repointed) "remove the link" else "remove the file",
     };
 }
 
@@ -142,7 +156,13 @@ pub fn generatedSet(gen_live_path: []const u8) Unit {
 /// unrecorded live file mox never wrote is left alone, never vanished), so
 /// `first_contact` is always false.
 pub fn vanished(live_path: []const u8) Unit {
-    return .{ .path = live_path, .kind = .vanished, .first_contact = false };
+    return .{ .path = live_path, .kind = .{ .vanished = .edited }, .first_contact = false };
+}
+
+/// A link mox planted whose source now composes to nothing here, with `left`
+/// standing in its place since: removed only by `--overwrite`.
+pub fn vanishedLink(live_path: []const u8, left: Vanished) Unit {
+    return .{ .path = live_path, .kind = .{ .vanished = left }, .first_contact = false };
 }
 
 fn lessByPath(_: void, a: Unit, b: Unit) bool {
@@ -221,13 +241,15 @@ test "generatedSet: always one unit at the generator's own path, never first con
     try testing.expect(!u.first_contact);
 }
 
-test "overwriteScope: one phrase per kind" {
+test "overwriteScope: one phrase per kind, the link's own for a re-pointed link" {
     try testing.expectEqualStrings("whole file", overwriteScope(.whole_file));
     try testing.expectEqualStrings("that key", overwriteScope(.{ .owned_key = "k" }));
     try testing.expectEqualStrings("re-point", overwriteScope(.{ .symlink_target = .link }));
     try testing.expectEqualStrings("replace with the link", overwriteScope(.{ .symlink_target = .not_link }));
     try testing.expectEqualStrings("regenerate the set", overwriteScope(.generated_set));
-    try testing.expectEqualStrings("remove the file", overwriteScope(.vanished));
+    try testing.expectEqualStrings("remove the file", overwriteScope(.{ .vanished = .edited }));
+    try testing.expectEqualStrings("remove the link", overwriteScope(.{ .vanished = .repointed }));
+    try testing.expectEqualStrings("remove the file", overwriteScope(.{ .vanished = .now_file }));
 }
 
 test "sortByPath: deterministic order regardless of insertion order" {

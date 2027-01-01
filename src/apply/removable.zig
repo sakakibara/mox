@@ -138,6 +138,14 @@ pub fn writtenFile(arena: std.mem.Allocator, io: Io, st: *const state.Draft, hom
     };
 }
 
+/// How `judge` rules on what is at `live_path`, where mox last applied a
+/// symlink, now that its source composes to nothing here; null when no
+/// record names a link mox applied there (one rollback put back is not).
+pub fn appliedLink(arena: std.mem.Allocator, io: Io, st: *const state.Draft, home: []const u8, live_path: []const u8) !?Verdict {
+    const target = st.readSymlink(live_path) orelse return null;
+    return try judge(arena, io, .{ .home = home }, live_path, .{ .symlink = target });
+}
+
 test "judge: the checks run in one order, keep first and the records last" {
     const builtin = @import("builtin");
     if (builtin.os.tag == .windows) return error.SkipZigTest;
