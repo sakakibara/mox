@@ -110,6 +110,39 @@ All notable changes to mox are documented here. The format follows
   `STALE` while it holds what mox wrote, which apply removes, and
   `DRIFT` once edited, which apply keeps; both exit 1, and the edited
   one is listed in `--json` and `--porcelain`. It said `GATED`, exit 0.
+- `mox diff` shows symlinks; it printed nothing for any symlink source,
+  even one `mox status` reported as `MISSING`, `OUTDATED`, `STALE` or
+  `DRIFT`. The link `mox apply` makes shows as the line
+  `symlink -> <target>`, against what it replaces, in one hunk even
+  where the text matches: an old link, a file's content
+  (`file (unreadable)` when diff cannot read it), or one line naming the
+  kind of any other entry, such as `directory`. A file mox wrote before
+  its source became a symlink shows so whether apply replaces it, as it
+  does while the file holds what mox wrote, or only `apply --overwrite`
+  does, once it is edited. A link mox planted whose source now composes
+  to nothing on this machine, which apply removes, shows as its line
+  removed. Once re-pointed or replaced by a file, it is drift that apply
+  keeps, and shows as `apply --overwrite` removes it: the link's line,
+  or the file's content. `--stat` counts such a link like any file,
+  and a link already in place shows nothing. A link apply would leave in
+  place under a symlinked directory is named on stderr with apply's
+  reason instead. A generator whose source has `symlink = true` shows
+  the files it produces, as `mox apply --dry-run` lists them.
+- `mox diff` never prints the target of a live link: a live link,
+  wherever apply re-points, replaces or removes it, shows as
+  `<mox:redacted-line>`, since mox keeps no outline of a link and cannot
+  tell who made one. diff printed in clear the target of a link apply
+  removes because its source left the tree or replaces with a file, a
+  secret in it included. The new target is masked where its secret sits,
+  a value resolved into any link target is masked in every other file,
+  and a resolved value is also masked without the whitespace at its
+  edges, as a link target holds it, when at least 8 bytes are left.
+  `mox commit` now counts a value resolved into a link target among
+  those it never writes into a source.
+- A live file `mox diff` cannot read is reported on stderr (`mox diff:
+  <path>: read failed: <error>`), the rest of the run goes on, and diff
+  exits 0, as it does for its other per-file errors. diff stopped the
+  whole run with `mox: error: <error>` and exited 1.
 
 ## [0.15.1] - 2026-12-20
 

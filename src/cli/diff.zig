@@ -203,10 +203,18 @@ const LiveMask = struct {
 
 /// Every form of every secret value this run resolved: diff composes
 /// every file before it prints one, so these are the values of the whole
-/// source, whichever file prints.
+/// source, whichever file prints. A value with the whitespace at its edges
+/// trimmed, as a link target trims it, is a form too, from
+/// `shapes.min_fragment` bytes like a line of a value of several lines.
 fn runForms(st: *State, arena: std.mem.Allocator) !shapes.Forms {
     const all = if (st.secrets) |c| try c.values(arena) else &.{};
-    return shapes.writtenForms(arena, all);
+    var values: std.ArrayList([]const u8) = .empty;
+    try values.appendSlice(arena, all);
+    for (all) |v| {
+        const t = std.mem.trim(u8, v, link_trim);
+        if (t.len >= shapes.min_fragment and t.len < v.len) try values.append(arena, t);
+    }
+    return shapes.writtenForms(arena, values.items);
 }
 
 /// The composed side of a diff, masked.
@@ -328,9 +336,9 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
         // directory) is never applied, so diff has nothing to compare it against.
         const rel = try mox.source.path.liveKeyRelToHome(ctx.alloc, home, file.live_path);
         if (ruleset.isPathIgnored(rel, false)) continue;
-        // Seed-once and symlink files carry no line-level composed content to
-        // diff (user-owned after first write / target-only respectively).
-        if (file.create_once or file.is_symlink) continue;
+        // A seed-once file carries no composed content to diff: it is the
+        // user's after its first write.
+        if (file.create_once) continue;
 
         // A GENERATOR produces N files at rendered paths and never materializes
         // its own; composing it as an ordinary file rejects its own `into`
@@ -376,17 +384,41 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
                 try ctx.err.print("mox diff:   failing item: {s}\n", .{cap});
             continue;
         };
-        // Composes to nothing on this machine. If mox wrote a whole file here,
-        // apply would remove it: show the live content on the removed side. A
-        // path mox never wrote (no record) or an already-absent file is not
-        // mox's to remove -- nothing to diff.
+        // Composes to nothing on this machine. A link mox planted here is
+        // judged as apply's `omitFile` judges it and shows as removed: the
+        // link apply removes, or a re-pointed link or a file in its place,
+        // drift that only `--overwrite` removes. Otherwise, if mox wrote a
+        // whole file here, its live content shows on the removed side; an
+        // edited one is removed only by `--overwrite`. A path mox never
+        // wrote (no record) or an already-absent file is not mox's to
+        // remove -- nothing to diff.
         const composed_bytes = composed orelse {
+            if (try mox.apply.removable.appliedLink(ctx.alloc, ctx.io, st, ctx.context.?.paths.home, file.live_path)) |v| switch (v) {
+                .remove => |found| {
+                    try diffFoundRemoval(ctx, st, sty, stat_mode, file.live_path, found, &total, &changed);
+                    continue;
+                },
+                .drift => |d| {
+                    try diffFoundRemoval(ctx, st, sty, stat_mode, file.live_path, d.found, &total, &changed);
+                    continue;
+                },
+                .linked_parent => {
+                    try ctx.err.print("mox diff: {f}: {s}\n", .{ display.of(file.live_path, home), mox.apply.parent_link.reason });
+                    continue;
+                },
+                .gone, .now_dir, .refused, .kept, .same_file, .ignored, .leave => {},
+            };
             if (file.own_paths.len == 0) {
                 const rec = st.read(file.live_path);
                 if (rec != null) try diffOne(ctx, st, sty, stat_mode, file.live_path, "", &.{}, &total, &changed);
             }
             continue;
         };
+
+        if (file.is_symlink) {
+            try diffSymlink(ctx, st, sty, stat_mode, home, file.live_path, composed_bytes, prov.items, &total, &changed);
+            continue;
+        }
 
         // A planted link rollback put back: --overwrite replaces it.
         if (try st.rolledBackLink(file.live_path)) |target| {
@@ -431,7 +463,7 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
         for (cands) |c| {
             if (try mox.apply.removable.judge(ctx.alloc, ctx.io, jc, c.live_path, mox.apply.removable.wroteOf(c)) != .remove) continue;
             if (c.kind == .symlink) {
-                try diffLinkRemoval(ctx, sty, stat_mode, c.live_path, c.target, &total, &changed);
+                try diffLinkRemoval(ctx, st, sty, stat_mode, c.live_path, c.target, &total, &changed);
             } else try diffOne(ctx, st, sty, stat_mode, c.live_path, "", &.{}, &total, &changed);
         }
         // A file a live generator no longer produces, which apply would prune.
@@ -455,10 +487,82 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
     return if (refused) 1 else 0;
 }
 
-/// A symlink apply would remove, shown as its one line `symlink -> <target>`
-/// going away.
+/// The bytes a link target drops from each edge of the render.
+const link_trim = " \t\r\n";
+
+/// The line a symlink to `target` shows as.
+fn linkLine(arena: std.mem.Allocator, target: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "symlink -> {s}\n", .{target});
+}
+
+/// Diff a symlink source as apply decides it (`symlinkDisposition`):
+/// nothing when the link is in place, else the line of the link apply makes
+/// replacing what is there -- an old link, shown as
+/// `<mox:redacted-line>`; a file's content, or `file (unreadable)`; or one
+/// line naming the kind of any other entry. A drifted site shows what
+/// `apply --overwrite` puts there, as a drifted file does; one apply leaves
+/// in place under a symlinked directory is reported instead. `home`
+/// shortens the path in that report.
+fn diffSymlink(
+    ctx: *app.Ctx,
+    st: *State,
+    sty: style.Style,
+    stat_mode: bool,
+    home: []const u8,
+    live_path: []const u8,
+    composed_bytes: []const u8,
+    prov_segments: []const mox.provenance.map.Segment,
+    total: *Stat,
+    changed: *usize,
+) !void {
+    const target = std.mem.trim(u8, composed_bytes, link_trim);
+    const site = mox.apply.applied.inspectSymSite(ctx.io, ctx.alloc, live_path);
+    const written = try mox.apply.removable.writtenFile(ctx.alloc, ctx.io, st, ctx.context.?.paths.home, live_path);
+    if (mox.apply.drift.symlinkDisposition(site, st.readSymlink(live_path), target, written != null) == .unchanged) return;
+    // Apply removes what is there before it links, and refuses to remove
+    // through a symlinked directory.
+    if (site != .absent and mox.apply.parent_link.through(ctx.io, ctx.context.?.paths.home, live_path, null)) {
+        try ctx.err.print("mox diff: {f}: {s}\n", .{ display.of(live_path, home), mox.apply.parent_link.reason });
+        return;
+    }
+    const link = try linkLine(ctx.alloc, target);
+    // The trim drops the composed lines before the target; the target's
+    // secret lines must still line up with its provenance.
+    const lead = composed_bytes.len - std.mem.trimStart(u8, composed_bytes, link_trim).len;
+    const prov = try linesFrom(ctx.alloc, prov_segments, std.mem.count(u8, composed_bytes[0..lead], "\n"));
+    const live: []const u8 = switch (site) {
+        .absent => "",
+        .symlink => |cur| return diffLinkLines(ctx, st, sty, stat_mode, live_path, try linkLine(ctx.alloc, cur), true, link, prov, total, changed),
+        .directory => "directory\n",
+        .other => switch (mox.apply.write.guardLiveRead(ctx.io, live_path)) {
+            .special => |k| try std.fmt.allocPrint(ctx.alloc, "{s}\n", .{@tagName(k)}),
+            .readable, .absent => if (try readLive(ctx, live_path)) |content|
+                return diffContent(ctx, st, sty, stat_mode, live_path, content, true, link, prov, total, changed)
+            else
+                "file (unreadable)\n",
+        },
+    };
+    try diffLinkLines(ctx, st, sty, stat_mode, live_path, live, false, link, prov, total, changed);
+}
+
+/// `segments` for the output with its first `n` lines dropped.
+fn linesFrom(arena: std.mem.Allocator, segments: []const mox.provenance.map.Segment, n: usize) ![]const mox.provenance.map.Segment {
+    if (n == 0) return segments;
+    var out: std.ArrayList(mox.provenance.map.Segment) = .empty;
+    for (segments) |s| {
+        const end = @as(usize, s.out_start) + s.out_len;
+        if (end <= n) continue;
+        const start = @max(s.out_start, n);
+        try out.append(arena, .{ .out_start = @intCast(start - n), .out_len = @intCast(end - start), .origin = s.origin });
+    }
+    return out.items;
+}
+
+/// A symlink mox planted that apply would remove, shown as its line going
+/// away.
 fn diffLinkRemoval(
     ctx: *app.Ctx,
+    st: *State,
     sty: style.Style,
     stat_mode: bool,
     live_path: []const u8,
@@ -466,18 +570,30 @@ fn diffLinkRemoval(
     total: *Stat,
     changed: *usize,
 ) !void {
-    const a_lines = try mox.diff.lines.splitLines(ctx.alloc, try std.fmt.allocPrint(ctx.alloc, "symlink -> {s}\n", .{target}));
-    const hunks = try mox.diff.lines.diff(ctx.alloc, a_lines, &.{});
-    changed.* += 1;
-    total.removed += 1;
-    if (stat_mode) {
-        try ctx.out.print(" {f} | +0 -1\n", .{display.of(live_path, ctx.context.?.paths.home)});
-        return;
-    }
-    try ctx.out.writeAll(try renderFile(ctx.alloc, live_path, a_lines, &.{}, hunks, sty));
+    try diffLinkLines(ctx, st, sty, stat_mode, live_path, try linkLine(ctx.alloc, target), true, "", &.{}, total, changed);
 }
 
-/// Diff a symlink apply replaces with the composed file `composed_bytes`.
+/// `found`, what stands where mox planted a link, shown going away as apply
+/// removes it: a link as its line, a file as its content, as `diffOne`
+/// shows a file apply removes.
+fn diffFoundRemoval(
+    ctx: *app.Ctx,
+    st: *State,
+    sty: style.Style,
+    stat_mode: bool,
+    live_path: []const u8,
+    found: mox.apply.removable.Found,
+    total: *Stat,
+    changed: *usize,
+) !void {
+    switch (found) {
+        .link => |target| try diffLinkRemoval(ctx, st, sty, stat_mode, live_path, target, total, changed),
+        .file => |content| try diffContent(ctx, st, sty, stat_mode, live_path, content, false, "", &.{}, total, changed),
+    }
+}
+
+/// Diff a symlink mox planted that apply replaces with the composed file
+/// `composed_bytes`.
 fn diffLinkReplace(
     ctx: *app.Ctx,
     st: *State,
@@ -490,11 +606,36 @@ fn diffLinkReplace(
     total: *Stat,
     changed: *usize,
 ) !void {
-    const a_lines = try mox.diff.lines.splitLines(ctx.alloc, try std.fmt.allocPrint(ctx.alloc, "symlink -> {s}\n", .{target}));
-    const b_lines = try mox.diff.lines.splitLines(ctx.alloc, composed_bytes);
-    const hunks = try mox.diff.lines.diff(ctx.alloc, a_lines, b_lines);
-    const s = statOf(hunks);
+    try diffLinkLines(ctx, st, sty, stat_mode, live_path, try linkLine(ctx.alloc, target), true, composed_bytes, prov_segments, total, changed);
+}
+
+/// Diff `live`, a link's line or the line naming another entry, against
+/// `composed`, whose provenance is `prov_segments`: apply replaces the whole
+/// entry, so one hunk replaces every line, even of equal text. The composed
+/// side is masked as `diffOne` masks it; the live side by every form of
+/// every value this run resolved, or, when it is a link (`redact`), each
+/// line whole. mox keeps no outline of a link and cannot tell who made one,
+/// so its target may hold a secret no form finds: one rotated or dropped
+/// since, one kept when `mox remove` released the link, a short line of
+/// one, one trimmed.
+fn diffLinkLines(
+    ctx: *app.Ctx,
+    st: *State,
+    sty: style.Style,
+    stat_mode: bool,
+    live_path: []const u8,
+    live: []const u8,
+    redact: bool,
+    composed: []const u8,
+    prov_segments: []const mox.provenance.map.Segment,
+    total: *Stat,
+    changed: *usize,
+) !void {
+    const a_lines = try mox.diff.lines.splitLines(ctx.alloc, live);
+    const b_lines = try mox.diff.lines.splitLines(ctx.alloc, composed);
+    const hunks = [_]Hunk{wholeHunk(a_lines.len, b_lines.len)};
     changed.* += 1;
+    const s = statOf(&hunks);
     total.added += s.added;
     total.removed += s.removed;
     if (stat_mode) {
@@ -502,7 +643,17 @@ fn diffLinkReplace(
         return;
     }
     const forms = try runForms(st, ctx.alloc);
-    try ctx.out.writeAll(try renderFile(ctx.alloc, live_path, a_lines, try composedShown(ctx.alloc, forms, b_lines, hunks, prov_segments), hunks, sty));
+    const a_shown = if (redact) blk: {
+        const all = try ctx.alloc.alloc([]const u8, a_lines.len);
+        @memset(all, mox.provenance.map.line_redaction);
+        break :blk all;
+    } else try formsShown(ctx.alloc, forms, a_lines);
+    try ctx.out.writeAll(try renderFile(ctx.alloc, live_path, a_shown, try composedShown(ctx.alloc, forms, b_lines, &hunks, prov_segments), &hunks, sty));
+}
+
+/// The one hunk that replaces all `a_len` lines with all `b_len`.
+fn wholeHunk(a_len: usize, b_len: usize) Hunk {
+    return .{ .a_start = 0, .a_len = @intCast(a_len), .b_start = 0, .b_len = @intCast(b_len) };
 }
 
 /// Diff one composed result against its live file, printing the rendered hunks
@@ -528,15 +679,45 @@ fn diffOne(
         try ctx.err.print("mox diff: {f}: not a regular file; skipped\n", .{display.of(live_path, ctx.context.?.paths.home)});
         return;
     }
-    const live: []const u8 = Io.Dir.cwd().readFileAlloc(ctx.io, live_path, ctx.alloc, .limited(max_file_bytes)) catch |e| switch (e) {
+    const live = (try readLive(ctx, live_path)) orelse return;
+    try diffContent(ctx, st, sty, stat_mode, live_path, live, false, composed_bytes, prov_segments, total, changed);
+}
+
+/// The content of the live file at `live_path`, empty when it is absent, or
+/// null when it cannot be read, which is reported.
+fn readLive(ctx: *app.Ctx, live_path: []const u8) !?[]const u8 {
+    return Io.Dir.cwd().readFileAlloc(ctx.io, live_path, ctx.alloc, .limited(max_file_bytes)) catch |e| switch (e) {
         error.FileNotFound => "",
-        else => return e,
+        error.OutOfMemory => return e,
+        else => {
+            try ctx.err.print("mox diff: {f}: read failed: {s}\n", .{ display.of(live_path, ctx.context.?.paths.home), @errorName(e) });
+            return null;
+        },
     };
-    if (std.mem.eql(u8, live, composed_bytes)) return;
+}
+
+/// `diffOne` against `live`, the live file's content. With `whole`, the
+/// live file is not of the kind composed, so one hunk replaces every line,
+/// even of equal text.
+fn diffContent(
+    ctx: *app.Ctx,
+    st: *State,
+    sty: style.Style,
+    stat_mode: bool,
+    live_path: []const u8,
+    live: []const u8,
+    whole: bool,
+    composed_bytes: []const u8,
+    prov_segments: []const mox.provenance.map.Segment,
+    total: *Stat,
+    changed: *usize,
+) !void {
+    if (!whole and std.mem.eql(u8, live, composed_bytes)) return;
 
     const a_lines = try mox.diff.lines.splitLines(ctx.alloc, live);
     const b_lines = try mox.diff.lines.splitLines(ctx.alloc, composed_bytes);
-    const hunks = mox.diff.lines.diff(ctx.alloc, a_lines, b_lines) catch |e| switch (e) {
+    const replaced = [_]Hunk{wholeHunk(a_lines.len, b_lines.len)};
+    const hunks: []const Hunk = if (whole) &replaced else mox.diff.lines.diff(ctx.alloc, a_lines, b_lines) catch |e| switch (e) {
         error.TooManyLines => {
             try ctx.err.print("mox diff: {f}: too large to diff\n", .{display.of(live_path, ctx.context.?.paths.home)});
             return;

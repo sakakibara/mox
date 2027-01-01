@@ -1895,6 +1895,32 @@ test "commit: a live line holding a value this run resolved is never routed, in 
     try std.testing.expectEqualStrings(edited, try read(io, a, try h.liveOf("notes.txt")));
 }
 
+test "commit: a live line holding a value a symlink's target resolved is never routed" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try setupEnv(a, io, &tmp, &.{.{ .name = "MOX_TEST_TOKEN", .value = "PASTED-9f3e1a" }});
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/<secret:env:MOX_TEST_TOKEN>\n");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    // Judged before the link, and alone when named.
+    try writeRepo(io, &tmp, "repo/src/a.txt", "a=1\nz=2\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try h.liveOf("a.txt"), .data = "a=1\ncopy=PASTED-9f3e1a\nz=2\n" });
+
+    const dry = try h.run(&.{ "mox", "commit", "--dry-run" });
+    try std.testing.expect(!contains(dry.out, "9f3e1a"));
+    try std.testing.expect(!contains(dry.err, "9f3e1a"));
+    try std.testing.expect(contains(dry.out, "may hold a secret"));
+    const plain = try h.run(&.{ "mox", "commit", try h.liveOf("a.txt") });
+    try std.testing.expect(!contains(plain.out, "9f3e1a"));
+    try std.testing.expect(!contains(plain.err, "9f3e1a"));
+    try std.testing.expectEqualStrings("a=1\nz=2\n", try read(io, a, try h.srcOf("a.txt")));
+}
+
 test "commit: a structured key whose live value holds a value this run resolved is never routed" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2501,6 +2527,147 @@ fn withSecretFile(a: std.mem.Allocator, io: Io, tmp: *std.testing.TmpDir, value:
 
 fn rotate(io: Io, path: []const u8, value: []const u8) !void {
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = value });
+}
+
+test "diff: a link mox planted shows as a redacted line, so a secret rotated or dropped since, or of short lines, never prints" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try withSecretFile(a, io, &tmp, "OLDSECRET1234");
+    const h = s.h;
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+
+    try rotate(io, s.path, "NEWSECRET5678");
+    const rotated = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), rotated.rc);
+    try std.testing.expect(!contains(rotated.out, "OLDSECRET1234"));
+    try std.testing.expect(!contains(rotated.out, "NEWSECRET5678"));
+    try std.testing.expect(contains(rotated.out, "@@ -1,1 +1,1 @@\n-" ++ redacted_line ++ "\n+symlink -> /nonexistent/" ++ redacted_secret ++ "/x\n"));
+
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/plain\n");
+    const dropped = try h.run(&.{ "mox", "diff" });
+    try std.testing.expect(!contains(dropped.out, "OLDSECRET1234"));
+    try std.testing.expect(contains(dropped.out, "@@ -1,1 +1,1 @@\n-" ++ redacted_line ++ "\n+symlink -> /nonexistent/plain\n"));
+
+    try rotate(io, s.path, "q1\nq2");
+    try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/y\n", .{s.ref}));
+    const short = try h.run(&.{ "mox", "diff" });
+    try std.testing.expect(!contains(try testutil.withoutTmpPath(h, short.out), "q2"));
+    try std.testing.expect(!contains(try testutil.withoutTmpPath(h, short.out), "q1"));
+    try std.testing.expect(contains(short.out, "@@ -1,2 +1,2 @@\n-" ++ redacted_line ++ "\n-" ++ redacted_line ++ "\n+symlink -> /nonexistent/" ++ redacted_secret ++ "\n+" ++ redacted_secret ++ "/y\n"));
+}
+
+test "diff: a secret whose edges a link target trims off is masked wherever diff prints it" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try withSecretFile(a, io, &tmp, "  TRIMMED-7c2e\t\n");
+    const h = s.h;
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "{s}\n", .{s.ref}));
+    try writeRepo(io, &tmp, "repo/src/notes.txt", "a=1\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try h.liveOf("notes.txt"), .data = "a=1\ncopy=TRIMMED-7c2e\n" });
+    try Io.Dir.cwd().deleteFile(io, try h.liveOf("lnk"));
+
+    const d = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), d.rc);
+    try std.testing.expect(!contains(d.out, "7c2e"));
+    try std.testing.expect(contains(d.out, "-copy=" ++ redacted_secret ++ "\n"));
+    try std.testing.expect(contains(d.out, "+symlink -> " ++ redacted_secret ++ "\n"));
+}
+
+test "diff: a link mox planted that apply removes or replaces with a file shows as a redacted line, its secret never printed" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try withSecretFile(a, io, &tmp, "LINKSECRET42");
+    const h = s.h;
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"gone\"]\nsymlink = true\n[\"lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/gone", try std.fmt.allocPrint(a, "/nonexistent/g-{s}\n", .{s.ref}));
+    try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/t-{s}\n", .{s.ref}));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+
+    try Io.Dir.cwd().deleteFile(io, try h.srcOf("gone"));
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "");
+    try writeRepo(io, &tmp, "repo/src/lnk", "now a file\n");
+    const d = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), d.rc);
+    try std.testing.expect(!contains(d.out, "LINKSECRET42"));
+    try std.testing.expect(contains(d.out, "@@ -1,1 +1,0 @@\n-" ++ redacted_line ++ "\n"));
+    try std.testing.expect(contains(d.out, "@@ -1,1 +1,1 @@\n-" ++ redacted_line ++ "\n+now a file\n"));
+
+    // The link rollback puts back where the file now belongs.
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    _ = try h.run(&.{ "mox", "rollback" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    _ = try Io.Dir.cwd().readLink(io, try h.liveOf("lnk"), &buf);
+    const back = try h.run(&.{ "mox", "diff" });
+    try std.testing.expect(!contains(back.out, "LINKSECRET42"));
+    try std.testing.expect(contains(back.out, "-" ++ redacted_line ++ "\n+now a file\n"));
+}
+
+test "diff: the old line of any link is a redacted line, a link `mox remove` released and one the user made included" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try withSecretFile(a, io, &tmp, "RELEASED-5d1a");
+    const h = s.h;
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "remove", try h.liveOf("lnk") })).rc);
+
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/plain\n");
+    const released = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), released.rc);
+    try std.testing.expect(!contains(released.out, "5d1a"));
+    try std.testing.expect(contains(released.out, "@@ -1,1 +1,1 @@\n-" ++ redacted_line ++ "\n+symlink -> /nonexistent/plain\n"));
+
+    try Io.Dir.cwd().deleteFile(io, try h.liveOf("lnk"));
+    try Io.Dir.cwd().symLink(io, "/nonexistent/mine", try h.liveOf("lnk"), .{});
+    const made = try h.run(&.{ "mox", "diff" });
+    try std.testing.expect(!contains(made.out, "/nonexistent/mine"));
+    try std.testing.expect(contains(made.out, "@@ -1,1 +1,1 @@\n-" ++ redacted_line ++ "\n+symlink -> /nonexistent/plain\n"));
+}
+
+test "diff: a value trimmed to fewer bytes than a fragment masks no text in another file" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try withSecretFile(a, io, &tmp, "ab\n");
+    const h = s.h;
+    try writeRepo(io, &tmp, "repo/src/a.cfg", try std.fmt.allocPrint(a, "k={s}\nz\n", .{s.ref}));
+    try writeRepo(io, &tmp, "repo/src/b.cfg", "ab\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try h.liveOf("b.cfg"), .data = "abc\n" });
+    const d = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), d.rc);
+    try std.testing.expect(contains(d.out, "@@ -1,1 +1,1 @@\n-abc\n+ab\n"));
 }
 
 test "diff: a secret line edited beyond its shape fails closed although another line holds its prefix, and neither value is printed" {

@@ -189,6 +189,355 @@ test "diff: a file whose source now composes to nothing shows the live content a
     try std.testing.expect(std.mem.indexOf(u8, d.out, "+\tname = one\n") == null);
 }
 
+test "diff: a symlink source shows the link apply would plant or re-point, and nothing once it is in place" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const h = try testutil.setup(a, io, &tmp, .{ .create_repo_src = true, .os = "darwin" });
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/target-a\n");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    const live = try h.liveOf("lnk");
+    const header = try std.fmt.allocPrint(a, "--- {s} (live)\n+++ {s} (composed)\n", .{ live, live });
+
+    const fresh = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), fresh.rc);
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ header, "@@ -1,0 +1,1 @@\n+symlink -> /nonexistent/target-a\n" }), fresh.out);
+
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    const same = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), same.rc);
+    try std.testing.expectEqualStrings("", same.out);
+
+    // The link mox planted is never shown: mox keeps no record of whether
+    // its target held a secret.
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/target-b\n");
+    const moved = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), moved.rc);
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ header, "@@ -1,1 +1,1 @@\n-" ++ mox.provenance.map.line_redaction ++ "\n+symlink -> /nonexistent/target-b\n" }), moved.out);
+    const stat = try h.run(&.{ "mox", "diff", "--stat" });
+    try std.testing.expectEqual(@as(u8, 0), stat.rc);
+    try std.testing.expectEqualStrings(try tilde(a, " ~/lnk | +1 -1\n 1 file(s) changed, +1 -1\n"), stat.out);
+}
+
+test "diff: a link the user re-pointed, or a file, directory or FIFO where the link belongs, shows what apply --overwrite puts there" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const h = try setup(a, io, &tmp, null);
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/target-a\n");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    const live = try h.liveOf("lnk");
+    const header = try std.fmt.allocPrint(a, "--- {s} (live)\n+++ {s} (composed)\n", .{ live, live });
+    const shown = try tilde(a, "~/lnk");
+
+    try Io.Dir.cwd().deleteFile(io, live);
+    try Io.Dir.cwd().symLink(io, "/nonexistent/mine", live, .{});
+    try std.testing.expect(lineWith((try h.run(&.{ "mox", "status" })).out, "DRIFT", shown));
+    const relinked = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), relinked.rc);
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ header, "@@ -1,1 +1,1 @@\n-" ++ mox.provenance.map.line_redaction ++ "\n+symlink -> /nonexistent/target-a\n" }), relinked.out);
+
+    try Io.Dir.cwd().deleteFile(io, live);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = live, .data = "hello\nworld\n" });
+    try std.testing.expect(lineWith((try h.run(&.{ "mox", "status" })).out, "DRIFT", shown));
+    const file = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), file.rc);
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ header, "@@ -1,2 +1,1 @@\n-hello\n-world\n+symlink -> /nonexistent/target-a\n" }), file.out);
+    const stat = try h.run(&.{ "mox", "diff", "--stat" });
+    try std.testing.expectEqualStrings(try tilde(a, " ~/lnk | +1 -2\n 1 file(s) changed, +1 -2\n"), stat.out);
+
+    try Io.Dir.cwd().deleteFile(io, live);
+    try writeRepo(io, &tmp, "home/lnk/inside.txt", "kept\n");
+    try std.testing.expect(lineWith((try h.run(&.{ "mox", "status" })).out, "DRIFT", shown));
+    const dir = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), dir.rc);
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ header, "@@ -1,1 +1,1 @@\n-directory\n+symlink -> /nonexistent/target-a\n" }), dir.out);
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", "--overwrite" })).rc);
+    try std.testing.expectEqualStrings("/nonexistent/target-a", try linkTarget(io, a, live));
+    try std.testing.expectEqualStrings("", (try h.run(&.{ "mox", "diff" })).out);
+
+    try Io.Dir.cwd().deleteFile(io, live);
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(try a.dupeSentinel(u8, live, 0), 0o644));
+    var guard = try FifoGuard.start(a, io, live);
+    defer guard.stop(io);
+    const fifo = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), fifo.rc);
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ header, "@@ -1,1 +1,1 @@\n-named_pipe\n+symlink -> /nonexistent/target-a\n" }), fifo.out);
+}
+
+test "diff: a link target resolved from a secret is masked on both sides, and in a file printed before it" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const h = try testutil.setup(a, io, &tmp, .{ .create_repo_src = true, .extra_env = &.{.{ .name = "MOX_TEST_TOKEN", .value = "LINKSECRET77" }} });
+    try writeRepo(io, &tmp, "repo/src/a.cfg", "a=1\n");
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/<secret:env:MOX_TEST_TOKEN>/x\n");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/<secret:env:MOX_TEST_TOKEN>/y\n");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try h.liveOf("a.cfg"), .data = "a=1\ncopy=LINKSECRET77\n" });
+    const d = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), d.rc);
+    try std.testing.expect(std.mem.indexOf(u8, d.out, "LINKSECRET77") == null);
+    try std.testing.expect(std.mem.indexOf(u8, d.err, "LINKSECRET77") == null);
+    const red = mox.provenance.map.secret_redaction;
+    try std.testing.expect(std.mem.indexOf(u8, d.out, "-copy=" ++ red ++ "\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d.out, "-" ++ mox.provenance.map.line_redaction ++ "\n+symlink -> /nonexistent/" ++ red ++ "/y\n") != null);
+}
+
+test "diff: a secret of several short lines in a link target after blank lines is masked on every line" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Lines this short are found by the target's provenance alone, which
+    // must still name them once the blank lines before the target are gone.
+    const h = try testutil.setup(a, io, &tmp, .{ .create_repo_src = true, .extra_env = &.{.{ .name = "MOX_TEST_TOKEN", .value = "q1\nq2" }} });
+    try writeRepo(io, &tmp, "repo/src/lnk", "\n\n/nonexistent/<secret:env:MOX_TEST_TOKEN>/x\n");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    const d = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), d.rc);
+    const red = mox.provenance.map.secret_redaction;
+    try std.testing.expect(std.mem.indexOf(u8, d.out, "@@ -1,0 +1,2 @@\n+symlink -> /nonexistent/" ++ red ++ "\n+" ++ red ++ "/x\n") != null);
+}
+
+test "diff: a live file it cannot read is reported, at a link's path as the link replacing it, and every other file still diffs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const h = try setup(a, io, &tmp, null);
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/target-a\n");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/b.conf", "b\n");
+    try writeRepo(io, &tmp, "repo/src/z.conf", "z\n");
+    try writeRepo(io, &tmp, "home/lnk", "private\n");
+    try writeRepo(io, &tmp, "home/b.conf", "mine\n");
+    try chmodPath(a, try h.liveOf("lnk"), 0o000);
+    try chmodPath(a, try h.liveOf("b.conf"), 0o000);
+
+    const d = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), d.rc);
+    try std.testing.expect(std.mem.indexOf(u8, d.err, try tilde(a, "mox diff: ~/lnk: read failed: ")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, d.err, try tilde(a, "mox diff: ~/b.conf: read failed: ")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, d.out, "@@ -1,1 +1,1 @@\n-file (unreadable)\n+symlink -> /nonexistent/target-a\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d.out, "+z\n") != null);
+    const stat = try h.run(&.{ "mox", "diff", "--stat" });
+    try std.testing.expectEqual(@as(u8, 0), stat.rc);
+    try std.testing.expectEqualStrings(try tilde(a, " ~/lnk | +1 -1\n ~/z.conf | +1 -0\n 2 file(s) changed, +2 -1\n"), stat.out);
+}
+
+test "diff: a change between a file and a link shows when the file's text is the link's line" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const h = try setup(a, io, &tmp, null);
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/target-a\n");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    const live = try h.liveOf("lnk");
+    const header = try std.fmt.allocPrint(a, "--- {s} (live)\n+++ {s} (composed)\n", .{ live, live });
+    const stat_row = try tilde(a, " ~/lnk | +1 -1\n 1 file(s) changed, +1 -1\n");
+
+    // A file where the link belongs.
+    try writeRepo(io, &tmp, "home/lnk", "symlink -> /nonexistent/target-a\n");
+    try std.testing.expect(lineWith((try h.run(&.{ "mox", "status" })).out, "DRIFT", try tilde(a, "~/lnk")));
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ header, "@@ -1,1 +1,1 @@\n-symlink -> /nonexistent/target-a\n+symlink -> /nonexistent/target-a\n" }), (try h.run(&.{ "mox", "diff" })).out);
+    try std.testing.expectEqualStrings(stat_row, (try h.run(&.{ "mox", "diff", "--stat" })).out);
+
+    // A file where the link mox planted is.
+    try Io.Dir.cwd().deleteFile(io, live);
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "");
+    try writeRepo(io, &tmp, "repo/src/lnk", "symlink -> /nonexistent/target-a\n");
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ header, "@@ -1,1 +1,1 @@\n-" ++ mox.provenance.map.line_redaction ++ "\n+symlink -> /nonexistent/target-a\n" }), (try h.run(&.{ "mox", "diff" })).out);
+    try std.testing.expectEqualStrings(stat_row, (try h.run(&.{ "mox", "diff", "--stat" })).out);
+}
+
+test "diff: a link apply leaves in place under a symlinked directory is reported, not diffed" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const h = try testutil.setup(a, io, &tmp, .{ .create_repo_src = true, .os = "darwin" });
+    try writeRepo(io, &tmp, "repo/src/dir/lnk", "/nonexistent/target-a\n");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"dir/lnk\"]\nsymlink = true\n");
+    try tmp.dir.createDirPath(io, "elsewhere");
+    try Io.Dir.cwd().symLink(io, try std.fs.path.join(a, &.{ h.root, "elsewhere" }), try h.liveOf("dir"), .{ .is_directory = true });
+
+    // Planting goes through the symlinked directory, as apply does.
+    const fresh = try h.run(&.{ "mox", "diff" });
+    try std.testing.expect(std.mem.indexOf(u8, fresh.out, "+symlink -> /nonexistent/target-a\n") != null);
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+
+    // Replacing the link there is refused, so diff shows apply's reason.
+    try writeRepo(io, &tmp, "repo/src/dir/lnk", "/nonexistent/target-b\n");
+    const moved = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), moved.rc);
+    try std.testing.expectEqualStrings("", moved.out);
+    try std.testing.expect(std.mem.indexOf(u8, moved.err, try tilde(a, "mox diff: ~/dir/lnk: left in place: a parent directory is a symlink\n")) != null);
+    const forced = try h.run(&.{ "mox", "apply", "--overwrite" });
+    try std.testing.expect(std.mem.indexOf(u8, forced.out, try tilde(a, "~/dir/lnk: left in place: a parent directory is a symlink")) != null);
+    try std.testing.expectEqualStrings("/nonexistent/target-a", try linkTarget(io, a, try std.fs.path.join(a, &.{ h.root, "elsewhere", "lnk" })));
+
+    // Composing to nothing, it is not removed there either.
+    try writeRepo(io, &tmp, "repo/src/dir/lnk", "# mox: when os=linux\n/nonexistent/target-b\n");
+    const gated = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), gated.rc);
+    try std.testing.expectEqualStrings("", gated.out);
+    try std.testing.expect(std.mem.indexOf(u8, gated.err, try tilde(a, "mox diff: ~/dir/lnk: left in place: a parent directory is a symlink\n")) != null);
+    const kept = try h.run(&.{ "mox", "apply" });
+    try std.testing.expect(std.mem.indexOf(u8, kept.out, try tilde(a, "~/dir/lnk: left in place: a parent directory is a symlink")) != null);
+    try std.testing.expectEqualStrings("/nonexistent/target-a", try linkTarget(io, a, try std.fs.path.join(a, &.{ h.root, "elsewhere", "lnk" })));
+}
+
+test "diff: a file mox wrote whose source becomes a symlink shows the link replacing it, edited or not" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const h = try testutil.setup(a, io, &tmp, .{ .create_repo_src = true, .os = "darwin" });
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/target-a\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    const live = try h.liveOf("lnk");
+    const header = try std.fmt.allocPrint(a, "--- {s} (live)\n+++ {s} (composed)\n", .{ live, live });
+    const shown = try tilde(a, "~/lnk");
+
+    // Edited, it is drift that apply keeps: diff shows what --overwrite puts
+    // there, as for a drifted file.
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = live, .data = "mine\n" });
+    try std.testing.expect(lineWith((try h.run(&.{ "mox", "status" })).out, "DRIFT", shown));
+    const edited = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), edited.rc);
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ header, "@@ -1,1 +1,1 @@\n-mine\n+symlink -> /nonexistent/target-a\n" }), edited.out);
+    try std.testing.expectEqual(@as(u8, 1), (try h.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expectEqualStrings("mine\n", try read(io, a, live));
+
+    // As mox wrote it, apply replaces it with the link.
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = live, .data = "/nonexistent/target-a\n" });
+    try std.testing.expect(lineWith((try h.run(&.{ "mox", "status" })).out, "OUTDATED", shown));
+    const unedited = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), unedited.rc);
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ header, "@@ -1,1 +1,1 @@\n-/nonexistent/target-a\n+symlink -> /nonexistent/target-a\n" }), unedited.out);
+    try std.testing.expectEqualStrings(try tilde(a, " ~/lnk | +1 -1\n 1 file(s) changed, +1 -1\n"), (try h.run(&.{ "mox", "diff", "--stat" })).out);
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expectEqualStrings("/nonexistent/target-a", try linkTarget(io, a, live));
+    try std.testing.expectEqualStrings("", (try h.run(&.{ "mox", "diff" })).out);
+}
+
+test "diff: a link mox planted whose source composes to nothing shows as removed, as a file does, and re-pointed or replaced by a file as --overwrite removes it" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const h = try testutil.setup(a, io, &tmp, .{ .create_repo_src = true, .os = "darwin", .extra_env = &.{.{ .name = "MOX_TEST_TOKEN", .value = "LINKSECRET77" }} });
+    const planted = "/nonexistent/target-a\n";
+    const gated = "# mox: when os=linux\n/nonexistent/target-a\n";
+    try writeRepo(io, &tmp, "repo/src/f.conf", "hello\n");
+    try writeRepo(io, &tmp, "repo/src/s.conf", "tok=<secret:env:MOX_TEST_TOKEN>\n");
+    try writeRepo(io, &tmp, "repo/src/lnk", planted);
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try writeRepo(io, &tmp, "repo/src/f.conf", "# mox: when os=linux\nhello\n");
+    try writeRepo(io, &tmp, "repo/src/lnk", gated);
+    const conf = try h.liveOf("f.conf");
+    const live = try h.liveOf("lnk");
+    const shown = try tilde(a, "~/lnk");
+    const header = try std.fmt.allocPrint(a, "--- {s} (live)\n+++ {s} (composed)\n", .{ live, live });
+    const conf_gone = try std.fmt.allocPrint(a, "--- {s} (live)\n+++ {s} (composed)\n@@ -1,1 +1,0 @@\n-hello\n", .{ conf, conf });
+    const link_gone = try std.mem.concat(a, u8, &.{ header, "@@ -1,1 +1,0 @@\n-" ++ mox.provenance.map.line_redaction ++ "\n" });
+
+    // As mox planted it, apply removes the link, as it removes the file.
+    try std.testing.expect(lineWith((try h.run(&.{ "mox", "status" })).out, "STALE", shown));
+    const both = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), both.rc);
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ conf_gone, link_gone }), both.out);
+    try std.testing.expectEqualStrings(try tilde(a, " ~/f.conf | +0 -1\n ~/lnk | +0 -1\n 2 file(s) changed, +0 -2\n"), (try h.run(&.{ "mox", "diff", "--stat" })).out);
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expect(!exists(io, conf));
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, live, .{ .follow_symlinks = false }));
+    try std.testing.expectEqualStrings("", (try h.run(&.{ "mox", "diff" })).out);
+
+    // Re-pointed, the link is drift that apply keeps, and diff shows what
+    // --overwrite does there: it removes the link.
+    try writeRepo(io, &tmp, "repo/src/lnk", planted);
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try writeRepo(io, &tmp, "repo/src/lnk", gated);
+    try Io.Dir.cwd().deleteFile(io, live);
+    try Io.Dir.cwd().symLink(io, "/nonexistent/mine", live, .{});
+    try std.testing.expect(lineWith((try h.run(&.{ "mox", "status" })).out, "DRIFT", shown));
+    const repointed = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), repointed.rc);
+    try std.testing.expectEqualStrings(link_gone, repointed.out);
+    try std.testing.expectEqual(@as(u8, 1), (try h.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expectEqualStrings("/nonexistent/mine", try linkTarget(io, a, live));
+    try std.testing.expectEqualStrings(link_gone, (try h.run(&.{ "mox", "diff" })).out);
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", "--overwrite" })).rc);
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, live, .{ .follow_symlinks = false }));
+    try std.testing.expectEqualStrings("", (try h.run(&.{ "mox", "diff" })).out);
+
+    // So is a file in its place, masked as any live file is.
+    try writeRepo(io, &tmp, "repo/src/lnk", planted);
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try writeRepo(io, &tmp, "repo/src/lnk", gated);
+    try Io.Dir.cwd().deleteFile(io, live);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = live, .data = "mine=LINKSECRET77\n" });
+    try std.testing.expect(lineWith((try h.run(&.{ "mox", "status" })).out, "DRIFT", shown));
+    const file = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), file.rc);
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ header, "@@ -1,1 +1,0 @@\n-mine=" ++ mox.provenance.map.secret_redaction ++ "\n" }), file.out);
+    try std.testing.expect(std.mem.indexOf(u8, file.err, "LINKSECRET77") == null);
+    try std.testing.expectEqualStrings(try tilde(a, " ~/lnk | +0 -1\n 1 file(s) changed, +0 -1\n"), (try h.run(&.{ "mox", "diff", "--stat" })).out);
+    try std.testing.expectEqual(@as(u8, 1), (try h.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expectEqualStrings("mine=LINKSECRET77\n", try read(io, a, live));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", "--overwrite" })).rc);
+    try std.testing.expect(!exists(io, live));
+    try std.testing.expectEqualStrings("", (try h.run(&.{ "mox", "diff" })).out);
+}
+
 test "diff --color=always colors +/- lines; --color=never and the non-TTY default do not" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -5601,7 +5950,9 @@ test "stale: an owned file is left in place and forgotten, and a symlink is remo
     try std.testing.expect(lineWith(s.out, "STALE", try tilde(a, "~/app.toml")));
     try std.testing.expect(lineWith(s.out, "STALE", try tilde(a, "~/link")));
     const d = try h.run(&.{ "mox", "diff" });
-    try std.testing.expect(std.mem.indexOf(u8, d.out, "-symlink -> /nonexistent/target") != null);
+    try std.testing.expect(lineWith(d.out, "--- ", try h.liveOf("link")));
+    try std.testing.expect(std.mem.indexOf(u8, d.out, "-" ++ mox.provenance.map.line_redaction ++ "\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d.out, "/nonexistent/target") == null);
     const r = try h.run(&.{ "mox", "apply" });
     try std.testing.expectEqual(@as(u8, 0), r.rc);
     try std.testing.expect(std.mem.indexOf(u8, r.out, try tilde(a, "left ~/app.toml in place (no longer managed)")) != null);
@@ -7100,7 +7451,7 @@ test "status, diff and apply --dry-run preview a planted link's replacement as t
     try std.testing.expect(std.mem.indexOf(u8, st.out, try tilde(a, "OUTDATED ~/.config/c.toml  (own 1) (replace the symlink mox planted with a file)")) != null);
     try std.testing.expect(std.mem.indexOf(u8, st.out, "DRIFT") == null);
     const d = try h.run(&.{ "mox", "diff" });
-    try std.testing.expect(std.mem.indexOf(u8, d.out, "-symlink -> ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d.out, "-" ++ mox.provenance.map.line_redaction ++ "\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, d.out, "+a = 1") != null);
     const dry = try h.run(&.{ "mox", "apply", "--dry-run" });
     try std.testing.expectEqual(@as(u8, 0), dry.rc);
