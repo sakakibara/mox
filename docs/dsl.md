@@ -7,8 +7,9 @@ practical tour: every directive, with the rules that govern it.
 
 A directive is a comment line whose body starts with `mox:`. The comment
 marker is the file's own line-comment lead: a structured format's own (`#` for
-TOML, YAML, INI and gitconfig, `//` for JSONC), and for any other file the one
-inferred from extension, shebang, or an apparent directive line:
+TOML, YAML, INI and gitconfig, `//` for JSONC), and for any other file, and a
+symlink source of any key, the one inferred from extension, shebang, or an
+apparent directive line:
 
 ```
 # mox: when os=darwin        (shell, toml, gitconfig, python, ...)
@@ -23,7 +24,9 @@ attributes and head directives), and its captures inside string values (see
 Captures in JSON). A generator source keyed `.json` is not a JSON layer but
 a template: its `for ... into` loop and the directives nested in it are
 generator syntax, written with `//`, and each file it produces is
-validated in the format its own path names (see Validation).
+validated in the format its own path names (see Validation). Nor is a
+symlink source keyed `.json`: it holds a link target, read as text (see
+Symlink under Attributes).
 
 ## Line directives
 
@@ -111,7 +114,9 @@ either, nor does a base-less source none of whose overlays match here: the
 scan runs before either decides the file is absent. A line
 that reads as a directive is one wherever it sits, a string value included:
 the DSL reads comment lines, not the format. Gate such content with an
-overlay instead, or keep the file single-layer.
+overlay instead, or keep the file single-layer. A symlink source is never
+merged, whatever its key: its base and overlays are alternative link
+targets, and each may carry directives (see Symlink under Attributes).
 
 Strict JSON reads its layers as JSON instead: any comment in a `.json` layer
 is refused, a `mox:` one naming where its directive lives (the attributes key
@@ -126,16 +131,17 @@ anything outside the loop, a leading `when` included, makes it no generator
 and is refused as a directive in strict JSON.
 
 The rule reads the same way from the other side. An axis-named `.d/` file is
-an overlay only where a category has layers to fold or to pick from: a
-structural merge, or a binary file's single winning layer. A text source has
-neither -- it composes from its base and the directives written in it -- so
-a `.d/` file named for an axis tuple beside one could only ever be dropped,
-and the compose refuses it with `OverlayOnTextFile`, naming it. Vary text per
-machine with a region directive and its `<name>.d/<region>/` fragments, or a
-`when` gate. A generator source (`for ... into`) refuses one too, in every
-category, with `OverlayOnGenerator`: the generator's own path never
-materializes, so no layer beside it has anything to compose into. Neither
-refusal depends on the overlay matching the machine composing.
+an overlay only where there are layers to fold or to pick from: a structural
+merge, a binary file's single winning layer, or a symlink source's link
+target, picked from its base and overlays whatever its key. Any other text
+source has no layers -- it composes from its base and the directives written
+in it -- so a `.d/` file named for an axis tuple beside one could only ever be
+dropped, and the compose refuses it with `OverlayOnTextFile`, naming it.
+Vary text per machine with a region directive and its `<name>.d/<region>/`
+fragments, or a `when` gate. A generator source (`for ... into`) refuses one
+too, in every category, with `OverlayOnGenerator`: the generator's own path
+never materializes, so no layer beside it has anything to compose into.
+Neither refusal depends on the overlay matching the machine composing.
 
 ## Axis expressions
 
@@ -644,7 +650,7 @@ directives -- where the format has comments. Strict JSON has none, so a
 | JSONC (`.jsonc`, or `format = "jsonc"`) | head directive, `//` | head directive, `//` | line directive, `//` |
 | strict JSON (`.json`) | `own` / `disown` / `check` attribute | `when` attribute | `defaults` attribute |
 | generator source (`for ... into`, any key) | not allowed | the loop's own `when`, in its marker (`//` for a `.json` key) | not allowed |
-| symlink source (`symlink = true`, any key) | not allowed | head directive, its marker (`//` for a `.json` key) | line directive, its marker |
+| symlink source (`symlink = true`, any key) | not allowed | head directive of each alternative, its marker | line directive, its marker |
 | any other text file | not allowed | head directive, its marker | line directive, its marker |
 
 Each file has one home for its directives. A directive attribute on any
@@ -678,8 +684,21 @@ format = "jsonc"
   on clone.
 - **Symlink.** `mox add` of a live symlink stores the link target as the source
   content and flags `symlink = true`. Apply plants a symlink at the live path.
-  The target is ordinary composed content, so it can vary by axis or interpolate
-  captures.
+  Whatever the key, the base and its axis overlays (`<key>.d/os=darwin`, with
+  or without a base) are alternative link targets: the most specific one whose
+  tuple matches and whose own head `when` holds is picked, and when none
+  applies nothing composes there. The pick is composed as text, in its marker:
+  its `when` blocks, regions, line directives and captures apply, each capture
+  written as plain text, and its fragments and data come from the key's own
+  `<key>.d/`. A head `when` conditions only its own alternative: with the base
+  gated off, a matching overlay still links, and an overlay gated off falls
+  back to the next most specific alternative. To keep a link off some machines
+  whichever alternative would apply, gate each alternative, use overlays alone
+  with no base (a machine none matches gets no link), or gate the path in
+  `.moxignore`. The base's head is checked on every machine and an
+  overlay's on a machine its tuple matches: one that declares `own`,
+  `disown` or `check`, or spells a head directive in another marker, is
+  the file's `ERROR` there.
 - **Seed-once.** `mox add --seed-once` records `seed_once = true`. Apply writes
   the target only when it is absent and never overwrites, drift-checks, or
   commits an existing one -- for a machine-local skeleton the user then edits.

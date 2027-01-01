@@ -504,7 +504,7 @@ test "walk: the head read is bounded and a large base still declares ownership" 
     try std.testing.expectEqual(@as(usize, 1), result.files[0].own_paths.len);
 }
 
-test "walk: own combined with seed_once or symlink is rejected" {
+test "walk: own combined with seed_once stops the walk; on a symlink it is that file's error" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -534,10 +534,8 @@ test "walk: own combined with seed_once or symlink is rejected" {
         \\symlink = true
         \\
     );
-    try std.testing.expectError(
-        error.OwnOnSymlink,
-        mox.source.tree.walk(arena.allocator(), io, src_dir, "/home/me"),
-    );
+    const tree = try mox.source.tree.walk(arena.allocator(), io, src_dir, "/home/me");
+    try std.testing.expectEqualStrings(mox.source.tree.link_head_error, tree.files[0].head_error);
 }
 
 test "walk: own on a generator source is rejected" {

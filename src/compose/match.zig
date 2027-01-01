@@ -21,7 +21,7 @@ pub fn matches(tuple: AxisTuple, resolver: *const Resolver) bool {
     return true;
 }
 
-/// The tuple to match a Cat A/C overlay against: its exact (verbatim
+/// The tuple to match a Cat A/C or symlink overlay against: its exact (verbatim
 /// filename) reading when that reading is present and satisfies `bindings`,
 /// else its extension-stripped reading. An axis value may itself contain a
 /// dot (a `hostname` value is the full dotted name, and every macOS hostname

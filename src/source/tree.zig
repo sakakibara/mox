@@ -58,7 +58,8 @@ pub const AxisTuple = struct {
     }
 };
 
-/// One overlay file in a Category A/C `.d/` directory, named by axis tuple.
+/// One overlay file in a `.d/` directory, named by axis tuple: a layer of a
+/// Category A/C file, or an alternative link target of a symlink.
 pub const Overlay = struct {
     /// Filesystem path to the overlay file.
     path: []const u8,
@@ -72,6 +73,15 @@ pub const Overlay = struct {
     /// candidate tuple in its own right -- and the one that wins, since it is
     /// what was actually written.
     exact_tuple: ?AxisTuple = null,
+};
+
+/// One alternative link target of a symlink source: its base, or one of its
+/// axis overlays, each a whole target of its own.
+pub const LinkAlternative = struct {
+    /// The file holding this alternative's text.
+    path: []const u8,
+    /// The overlay this alternative is, or null for the base.
+    overlay: ?Overlay = null,
 };
 
 /// One fragment file inside a region directory (Category B).
@@ -133,6 +143,11 @@ pub const ManagedFile = struct {
     source_base_path: []const u8,
     /// Absolute on-disk path of the base file. Empty when `has_base` is false.
     source_base_abs: []const u8,
+    /// Absolute path of the key in its source root, whether or not a base
+    /// sits there, so `<key_abs>.d/` is the key's own `.d/`; overlays and
+    /// regions the private layer adds sit under the private root instead.
+    /// Empty when the file was constructed directly (not via `walk`).
+    key_abs: []const u8 = "",
     /// Resolved live path, e.g. `/home/me/.zshrc`.
     live_path: []const u8,
     /// True if a base file exists at `source_base_path`. False indicates
@@ -208,19 +223,53 @@ pub const ManagedFile = struct {
     defaults: []const attributes.Default = &.{},
 
     /// The comment marker directives in this file are written in, or null
-    /// when it has none: a structured format's own marker (none for strict
-    /// JSON), else the one inferred from the source's name and content.
+    /// when it has none: a symlink's `linkMarker`, its key's format ignored;
+    /// a structured format's own marker (none for strict JSON); else the one
+    /// inferred from the source's name and content. For a symlink, `content`
+    /// is the alternative being read.
     pub fn marker(self: ManagedFile, content: []const u8) ?[]const u8 {
+        if (self.is_symlink) return linkMarker(self.source_base_path, content);
         if (self.format) |f| return f.marker();
         return dsl.comment.markerForFile(self.source_base_path, content);
     }
 
     /// The marker a generator template or loop in this file is spelled
     /// with: a strict-JSON key's template is no JSON document, so its loop
-    /// lines are `//` comments.
+    /// lines are `//` comments. A symlink's are in its own marker.
     pub fn generatorMarker(self: ManagedFile, content: []const u8) ?[]const u8 {
-        if (self.format == .json) return "//";
+        if (self.format == .json and !self.is_symlink) return "//";
         return self.marker(content);
+    }
+
+    /// Every alternative link target of this symlink source: its base when
+    /// it has one, then each axis overlay.
+    pub fn linkAlternatives(self: ManagedFile, arena: std.mem.Allocator) std.mem.Allocator.Error![]const LinkAlternative {
+        const out = try arena.alloc(LinkAlternative, @intFromBool(self.has_base) + self.overlays.len);
+        var i: usize = 0;
+        if (self.has_base) {
+            out[0] = .{ .path = self.source_base_abs };
+            i = 1;
+        }
+        for (self.overlays) |o| {
+            out[i] = .{ .path = o.path, .overlay = o };
+            i += 1;
+        }
+        return out;
+    }
+
+    /// This symlink source as the text source each of its alternatives
+    /// composes as: no format, gate or overlays, and `has_base` set with a
+    /// base path naming the key even when it has no base, so fragments and
+    /// data resolve against the key's own `<key>.d/`. The alternative's text
+    /// is handed to the composer; nothing is read from that base path.
+    pub fn linkText(self: ManagedFile) ManagedFile {
+        var text = self;
+        text.format = null;
+        text.gate = null;
+        text.overlays = &.{};
+        text.has_base = true;
+        if (!self.has_base) text.source_base_abs = self.key_abs;
+        return text;
     }
 
     /// Absolute path of the TOML data source a `# mox: for` in this file
@@ -249,6 +298,14 @@ pub const ManagedFile = struct {
         return try path_mod.joinKeyOnto(arena, overlay_dir, data_source);
     }
 };
+
+/// The marker a symlink source's text is read in, whatever its key's
+/// format: the one its key's name, then the text's shebang or an apparent
+/// directive, names. One definition, so the walk reads a symlink's head as
+/// compose reads it.
+fn linkMarker(key: []const u8, content: []const u8) ?[]const u8 {
+    return dsl.comment.markerForFile(key, content);
+}
 
 /// The complete scanned source tree.
 pub const ManagedTree = struct {
@@ -552,6 +609,7 @@ fn walkDir(
         try files.append(arena, .{
             .source_base_path = rel,
             .source_base_abs = abs,
+            .key_abs = abs,
             .live_path = live,
             .has_base = true,
             .overlays = overlays,
@@ -628,12 +686,14 @@ fn walkDir(
         try files.append(arena, .{
             .source_base_path = rel,
             .source_base_abs = "",
+            .key_abs = try std.fs.path.join(arena, &.{ abs_prefix, base_name }),
             .live_path = live,
             .has_base = false,
             .overlays = overlays,
             .regions = regions,
             .mode = explicit_mode orelse 0o644,
             .mode_explicit = explicit_mode != null,
+            .is_symlink = attrs.symlink(target_key),
             .ownership = decl.ownership,
             .own_paths = decl.own_paths,
             .check_argv = decl.check_argv,
@@ -688,9 +748,10 @@ pub const wrong_marker_head_error = "a head directive or whole-file gate is spel
 const probe_markers = [_][]const u8{ "#", "//", ";", "--" };
 
 /// Resolve a target's format and read its declaration: a strict-JSON
-/// target's from its `.mox/attributes.toml` entry, every other one's from
-/// its base head. An attributes entry that breaks the schema, or a tombstone
-/// beside a source, is this file's error alone.
+/// target's from its `.mox/attributes.toml` entry, every other one's -- a
+/// symlink's whatever its key -- from its base head. An attributes entry that
+/// breaks the schema, or a tombstone beside a source, is this file's error
+/// alone.
 fn declChecked(
     arena: std.mem.Allocator,
     io: Io,
@@ -703,7 +764,7 @@ fn declChecked(
     const format = format_mod.resolve(target_key, entry.jsonc);
     if (entry.err.len > 0) return .{ .head_error = entry.err, .attrs_error = true, .format = format };
     if (entry.released) return .{ .head_error = released_with_source_error, .format = format };
-    if (format == .json) {
+    if (format == .json and !attrs.symlink(target_key)) {
         var decl = try attributeDecl(arena, io, base, target_key, entry, attrs);
         decl.format = format;
         decl.attrs_error = decl.head_error.len > 0;
@@ -713,6 +774,41 @@ fn declChecked(
     var decl = try headChecked(arena, io, b, target_key, format, attrs, diag);
     decl.format = format;
     return decl;
+}
+
+/// The error a symlink's head takes when it declares ownership or a check.
+pub const link_head_error = "own, disown and check do not apply to a symlink: its source holds a link target";
+
+/// Why the head `content` of an alternative of the symlink at `key` is
+/// refused, or null: a head directive or gate spelled in a marker other
+/// than its own, which compose would put in the target as text, or any
+/// `own`, `disown` or `check` line. The walk reads the base's head; compose
+/// reads an overlay's on a machine its tuple matches.
+pub fn linkHeadError(arena: std.mem.Allocator, content: []const u8, key: []const u8) error{OutOfMemory}!?[]const u8 {
+    const real_marker = linkMarker(key, content) orelse return null;
+    if (try otherMarkerError(arena, content, real_marker)) |e| return e;
+    const parsed = head.parse(arena, content, real_marker) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return link_head_error,
+    };
+    if (parsed.ownership != .none) return link_head_error;
+    return null;
+}
+
+/// `wrong_marker_head_error` when a head under any marker but `real_marker`
+/// holds an own/disown/check declaration or a whole-file `when` gate, inert
+/// under the real one; null otherwise. A gate is a legitimate head construct
+/// on any target, so only the WRONG marker makes it garbage.
+fn otherMarkerError(arena: std.mem.Allocator, content: []const u8, real_marker: []const u8) error{OutOfMemory}!?[]const u8 {
+    for (probe_markers) |marker| {
+        if (std.mem.eql(u8, marker, real_marker)) continue;
+        const probed = head.parse(arena, content, marker) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return wrong_marker_head_error,
+        };
+        if (probed.ownership != .none or probed.gate != null) return wrong_marker_head_error;
+    }
+    return null;
 }
 
 /// A strict-JSON target's declaration from its attributes entry: the same
@@ -733,7 +829,6 @@ fn attributeDecl(
         };
     }
     if (entry.ownership == .none) return decl;
-    if (attrs.symlink(target_key)) return .{ .head_error = ".mox/attributes.toml: own cannot combine with symlink" };
     if (attrs.seedOnce(target_key)) return .{ .head_error = ".mox/attributes.toml: own cannot combine with seed_once" };
     if (base) |b| {
         if (readHead(arena, io, b.dir, b.name)) |content| {
@@ -760,10 +855,12 @@ fn attributeDecl(
 
 /// Read and validate a base file's head declaration. No directives yields an
 /// empty declaration; a declaration is rejected on an unstructured target,
-/// combined with `symlink` or `seed_once`, on a generator source, on a
-/// malformed directive line, or when a path fails the key grammar -- `diag`
-/// names the target (and the offending path). `format` is the target's
-/// resolved format, never strict JSON, which declares in its attributes.
+/// combined with `seed_once`, on a generator source, on a malformed
+/// directive line, or when a path fails the key grammar -- `diag` names the
+/// target (and the offending path). A symlink's head, whatever its key, is
+/// read in its own marker and any refusal is this file's error
+/// (`linkHeadError`). `format` is the target's resolved format, strict JSON
+/// only as a symlink's key.
 fn headChecked(
     arena: std.mem.Allocator,
     io: Io,
@@ -774,6 +871,7 @@ fn headChecked(
     diag: ?*Diag,
 ) !Decl {
     const content = readHead(arena, io, base.dir, base.name) orelse return .{};
+    if (attrs.symlink(target_key)) return .{ .head_error = (try linkHeadError(arena, content, target_key)) orelse "" };
 
     const format = format_opt orelse {
         // Directives on an unstructured target cannot take effect. A prose
@@ -793,22 +891,9 @@ fn headChecked(
     const real_marker = format.marker().?;
 
     // A structured target has exactly one real marker (unlike the
-    // unstructured case above, where no marker is "correct"): probe every
-    // OTHER spelling for an own/disown/check declaration or a whole-file
-    // `when` gate that would be inert under the real one. Mirrors the
-    // unstructured probe's loop, but the signal is own/disown OR gate here,
-    // since a gate is a legitimate head construct on any target and only
-    // the WRONG marker makes it garbage.
-    for (probe_markers) |marker| {
-        if (std.mem.eql(u8, marker, real_marker)) continue;
-        const probed = head.parse(arena, content, marker) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .head_error = wrong_marker_head_error },
-        };
-        if (probed.ownership != .none or probed.gate != null) {
-            return .{ .head_error = wrong_marker_head_error };
-        }
-    }
+    // unstructured case above, where no marker is "correct"), so every
+    // OTHER spelling is probed.
+    if (try otherMarkerError(arena, content, real_marker)) |e| return .{ .head_error = e };
 
     const parsed = head.parse(arena, content, real_marker) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -831,10 +916,6 @@ fn headChecked(
     };
     if (parsed.ownership == .none) return .{};
 
-    if (attrs.symlink(target_key)) {
-        setDiag(diag, target_key);
-        return error.OwnOnSymlink;
-    }
     if (attrs.seedOnce(target_key)) {
         setDiag(diag, target_key);
         return error.OwnOnSeedOnce;

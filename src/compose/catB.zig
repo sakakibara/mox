@@ -372,7 +372,8 @@ pub fn composeTracked(
 /// `composeTracked` with the base layer's text already in hand. Cat A routes
 /// a directive-bearing structured single layer here with its head processed
 /// by the leading-block pass (ownership and check lines stripped), so head
-/// handling happens exactly once, in that pass.
+/// handling happens exactly once, in that pass; a symlink routes the text of
+/// the alternative it picked (`compose.pickLink`).
 pub fn composeTrackedContent(
     arena: std.mem.Allocator,
     io: Io,
@@ -396,10 +397,13 @@ pub fn composeTrackedContent(
         json_state.dialect = f.jsonDialect();
         ctx.json = &json_state;
     };
-    // Every other file encodes each value for the context it lands in.
+    // Every other file encodes each value for the context it lands in. A
+    // symlink's text is its link target, a path, so a value lands as itself
+    // whatever its key names.
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(arena);
-    var enc = context.Encoder.init(context.kindFor(file.format, file.live_path, base_content), &out, secrets == null);
+    const kind: context.Kind = if (file.is_symlink) .text else context.kindFor(file.format, file.live_path, base_content);
+    var enc = context.Encoder.init(kind, &out, secrets == null);
     if (ctx.json == null) ctx.encoder = &enc;
 
     const marker = file.marker(base_content) orelse {
@@ -537,6 +541,18 @@ fn wholeFileGateExpr(base_content: []const u8, parsed: dsl.ast.ParsedFile) ?*con
     return first.kind.when_gate.when;
 }
 
+/// The whole-file gate `composeTrackedContent` evaluates when it composes
+/// `content` as `file`'s base, or null when it has none. Text that does not
+/// parse has none here: composing it reports the error with its line.
+pub fn headGate(arena: std.mem.Allocator, file: ManagedFile, content: []const u8) error{OutOfMemory}!?*const dsl.ast.AxisExpr {
+    const marker = file.marker(content) orelse return null;
+    const parsed = dsl.driver.parseFile(arena, content, marker, null) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return wholeFileGateExpr(content, parsed);
+}
+
 /// Public, non-evaluating counterpart to the whole-file gate check
 /// `composeTrackedContent` runs: the same detection, without deciding whether
 /// it holds. Used to advise on an out-of-vocabulary os=/arch= literal in the
@@ -548,9 +564,7 @@ pub fn wholeFileGateAxisExpr(arena: std.mem.Allocator, io: Io, file: ManagedFile
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    const marker = file.generatorMarker(base_content) orelse return null;
-    const parsed = dsl.driver.parseFile(arena, base_content, marker, null) catch return null;
-    return wholeFileGateExpr(base_content, parsed);
+    return headGate(arena, file, base_content);
 }
 
 /// One file produced by a generator (`for ... into`): the resolved live path,

@@ -5520,6 +5520,124 @@ test "commit: symlink-target keep syncs a plain-literal source written without a
     try std.testing.expectEqualStrings("/tmp/mox-new-target\n", try read(io, a, try h.srcOf("mylink")));
 }
 
+test "commit: keeping a re-pointed link an overlay composed is manual and changes neither base nor overlay" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const keys = [_][]const u8{ "icon.png", "mylink" };
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"icon.png\"]\nsymlink = true\n\n[\"mylink\"]\nsymlink = true\n");
+    for (keys) |k| {
+        try writeRepo(io, &tmp, try std.fmt.allocPrint(a, "repo/src/{s}", .{k}), "/tmp/mox-base\n");
+        try writeRepo(io, &tmp, try std.fmt.allocPrint(a, "repo/src/{s}.d/os=darwin", .{k}), "/tmp/mox-darwin\n");
+    }
+    const h = try setup(a, io, &tmp, .{});
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    for (keys) |k| {
+        const live = try h.liveOf(k);
+        try std.testing.expectEqualStrings("/tmp/mox-darwin", try linkTarget(io, a, live));
+        try Io.Dir.cwd().deleteFile(io, live);
+        try Io.Dir.cwd().symLink(io, "/tmp/mox-new-target", live, .{});
+    }
+
+    const res = try h.run(&.{ "mox", "commit", "--yes" });
+    try std.testing.expectEqual(@as(u8, 1), res.rc);
+    try std.testing.expect(std.mem.indexOf(u8, res.out, "2 manual") != null);
+    for (keys) |k| {
+        try std.testing.expect(std.mem.indexOf(u8, res.out, try tilde(a, try std.fmt.allocPrint(a, "manual: ~/{s} (", .{k}))) != null);
+        try std.testing.expectEqualStrings("/tmp/mox-base\n", try read(io, a, try h.srcOf(k)));
+        try std.testing.expectEqualStrings("/tmp/mox-darwin\n", try read(io, a, try h.srcOf(try std.fmt.allocPrint(a, "{s}.d/os=darwin", .{k}))));
+    }
+}
+
+test "commit: keeping a re-pointed link of a gated binary-extension key is manual and keeps the gate" {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const source = "# mox: when os=darwin\n/tmp/mox-a\n";
+    try writeRepo(io, &tmp, "repo/src/icon.png", source);
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"icon.png\"]\nsymlink = true\n");
+    const h = try setup(a, io, &tmp, .{});
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    const live = try h.liveOf("icon.png");
+    try std.testing.expectEqualStrings("/tmp/mox-a", try linkTarget(io, a, live));
+    try Io.Dir.cwd().deleteFile(io, live);
+    try Io.Dir.cwd().symLink(io, "/tmp/mox-b", live, .{});
+
+    const res = try h.run(&.{ "mox", "commit", "--yes" });
+    try std.testing.expectEqual(@as(u8, 1), res.rc);
+    try std.testing.expect(std.mem.indexOf(u8, res.out, try tilde(a, "manual: ~/icon.png (")) != null);
+    try std.testing.expectEqualStrings(source, try read(io, a, try h.srcOf("icon.png")));
+}
+
+/// The symlink source `key` holding `base`, with `overlay` (its path under
+/// src/ and its text) beside it when given, links `/tmp/base` here; once the
+/// live link is re-pointed, keeping it is manual under --dry-run and --yes,
+/// and every source stays byte-identical.
+fn expectRepointedBaseKeptManual(key: []const u8, base: []const u8, overlay: ?[2][]const u8) !void {
+    if (!std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try writeRepo(io, &tmp, try std.fmt.allocPrint(a, "repo/src/{s}", .{key}), base);
+    if (overlay) |o| try writeRepo(io, &tmp, try std.fmt.allocPrint(a, "repo/src/{s}", .{o[0]}), o[1]);
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", try std.fmt.allocPrint(a, "[\"{s}\"]\nsymlink = true\n", .{key}));
+    const h = try setup(a, io, &tmp, .{});
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    const live = try h.liveOf(key);
+    try std.testing.expectEqualStrings("/tmp/base", try linkTarget(io, a, live));
+    try Io.Dir.cwd().deleteFile(io, live);
+    try Io.Dir.cwd().symLink(io, "/tmp/mox-new-target", live, .{});
+
+    const manual = try tilde(a, try std.fmt.allocPrint(a, "manual: ~/{s} (symlink target changed, but its source holds more than its target line", .{key}));
+    for ([_][]const u8{ "--dry-run", "--yes" }) |mode| {
+        const res = try h.run(&.{ "mox", "commit", mode });
+        try std.testing.expectEqualStrings(base, try read(io, a, try h.srcOf(key)));
+        if (overlay) |o| try std.testing.expectEqualStrings(o[1], try read(io, a, try h.srcOf(o[0])));
+        try std.testing.expect(std.mem.indexOf(u8, res.out, manual) != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.out, "would keep") == null);
+        try std.testing.expect(std.mem.indexOf(u8, res.out, "committed") == null);
+        try std.testing.expectEqual(@as(u8, 1), res.rc);
+    }
+}
+
+test "commit: keeping a re-pointed link is manual when its base, picked beside an overlay, holds a default line" {
+    try expectRepointedBaseKeptManual("mylink", "# mox: default foo=\"bar\"\n/tmp/base\n", .{ "mylink.d/os=linux", "/tmp/linux\n" });
+}
+
+test "commit: keeping a re-pointed link is manual when its base, picked beside an overlay, holds keep-empty" {
+    try expectRepointedBaseKeptManual("mylink", "# mox: keep-empty\n/tmp/base\n", .{ "mylink.d/os=linux", "/tmp/linux\n" });
+}
+
+test "commit: keeping a re-pointed link is manual when its base, picked beside an overlay, holds a region false here" {
+    try expectRepointedBaseKeptManual("mylink", "# mox: when os=linux\n/tmp/l\n# mox: end\n/tmp/base\n", .{ "mylink.d/arch=nope", "/tmp/x\n" });
+}
+
+test "commit: keeping a re-pointed link of a binary-extension key is manual when its source holds a region false here" {
+    try expectRepointedBaseKeptManual("icon.png", "# mox: when os=linux\n/tmp/l\n# mox: end\n/tmp/base\n", null);
+}
+
+test "commit: keeping a re-pointed link of a binary-extension key is manual when its source holds a default line" {
+    try expectRepointedBaseKeptManual("icon.png", "# mox: default foo=\"bar\"\n/tmp/base\n", null);
+}
+
+test "commit: keeping a re-pointed link of a binary-extension key is manual when its source holds keep-empty" {
+    try expectRepointedBaseKeptManual("icon.png", "# mox: keep-empty\n/tmp/base\n", null);
+}
+
 // -- generated-leaf keep --
 
 /// A generator source at `src/.config/gen.inc` producing one file per row,

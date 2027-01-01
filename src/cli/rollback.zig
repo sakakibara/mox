@@ -83,7 +83,6 @@ fn rollbackOpened(ctx: *app.Ctx, a: cli.Args(Spec), st: *mox.state.Draft) anyerr
         if (unusable) |why| try ctx.err.print("mox rollback: warning: {s}; whole-file restores proceed, partial targets cannot be re-patched\n", .{why});
         const base_tree: ?mox.source.tree.ManagedTree = if (unusable != null) null else mox.source.tree.walkDiag(ctx.alloc, ctx.io, src_dir, context.paths.home, &walk_diag) catch |e| switch (e) {
             error.FileNotFound => null,
-            error.OwnOnSymlink,
             error.OwnOnSeedOnce,
             error.OwnOnGenerator,
             error.OwnAndDisown,

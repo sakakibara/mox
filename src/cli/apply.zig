@@ -107,7 +107,6 @@ pub fn walkTreeOrReport(ctx: *app.Ctx, cmd: []const u8, src_dir: []const u8, hom
             try ctx.err.writeAll("Run 'mox init' first.\n");
             return null;
         },
-        error.OwnOnSymlink,
         error.OwnOnSeedOnce,
         error.OwnOnGenerator,
         error.OwnAndDisown,
@@ -667,7 +666,7 @@ fn applyPass(
                 }, &counts, &snapshotted);
             }
         } else {
-            try omitFile(ctx, st, file, force, dry_run, &units, &counts, &snapshotted);
+            try omitFile(ctx, st, file, &bindings, force, dry_run, &units, &counts, &snapshotted);
         }
     }
 
@@ -1878,28 +1877,41 @@ fn prependPathDirs(
     }
 }
 
-/// A file just skipped as axis-gated off: when its whole-file gate names an
-/// `os=`/`arch=` literal outside the closed set `machine.state.capture` can
-/// ever bind (e.g. `macos` instead of `darwin`), warn -- such a gate can never
-/// match any real machine, silently. Scoped to the whole-file gate alone; a
-/// region gate or an overlay tuple is `mox doctor`'s repo-wide sweep to catch.
-/// Best-effort: any failure to re-read or re-parse the file it just skipped
-/// leaves the plain skip line as the only output.
-fn warnBadWholeFileGateAxis(ctx: *app.Ctx, file: mox.source.tree.ManagedFile) !void {
-    const expr = (mox.compose.wholeFileGateAxisExpr(ctx.alloc, ctx.io, file) catch |e| switch (e) {
+/// A file just skipped as axis-gated off: when its whole-file gate (for a
+/// symlink, the head gate of each alternative that closed under `bindings`)
+/// names an `os=`/`arch=` literal outside the closed set
+/// `machine.state.capture` can ever bind (e.g. `macos` instead of `darwin`),
+/// warn -- such a gate can never match any real machine, silently. Scoped to
+/// the whole-file gate alone; a region gate or an overlay tuple is `mox
+/// doctor`'s repo-wide sweep to catch. Best-effort: any failure to re-read or
+/// re-parse the file it just skipped leaves the plain skip line as the only
+/// output.
+fn warnBadWholeFileGateAxis(ctx: *app.Ctx, file: mox.source.tree.ManagedFile, bindings: *const mox.dsl.resolver.Resolver) !void {
+    const expr = (mox.compose.wholeFileGateAxisExpr(ctx.alloc, ctx.io, file, bindings) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     }) orelse return;
     const ax = try mox.source.axes.ofAxisExpr(ctx.alloc, expr);
-    for (ax.valuesFor("os")) |v| {
-        if (mox.machine.state.isValidOsValue(v.value)) continue;
+    const os_values = ax.valuesFor("os");
+    for (os_values, 0..) |v, i| {
+        if (mox.machine.state.isValidOsValue(v.value) or namedBefore(os_values, i)) continue;
         const hint = if (std.mem.eql(u8, v.value, "macos")) " -- macos spells darwin" else "";
         try ctx.err.print("mox apply:   bad-axis-value os={s} (not a recognized os; darwin/linux/windows are the common ones{s})\n", .{ v.value, hint });
     }
-    for (ax.valuesFor("arch")) |v| {
-        if (mox.machine.state.isValidArchValue(v.value)) continue;
+    const arch_values = ax.valuesFor("arch");
+    for (arch_values, 0..) |v, i| {
+        if (mox.machine.state.isValidArchValue(v.value) or namedBefore(arch_values, i)) continue;
         try ctx.err.print("mox apply:   bad-axis-value arch={s} (not a recognized arch; aarch64/x86_64 are the common ones)\n", .{v.value});
     }
+}
+
+/// True when `values[i]` is a value an earlier one already names, so a
+/// literal several gates spell is advised once.
+fn namedBefore(values: []const mox.source.axes.Value, i: usize) bool {
+    for (values[0..i]) |v| {
+        if (std.mem.eql(u8, v.value, values[i].value)) return true;
+    }
+    return false;
 }
 
 /// One generator's state carried from the compose+write pass to the deferred
@@ -1941,6 +1953,7 @@ fn omitFile(
     ctx: *app.Ctx,
     st: *State,
     file: mox.source.tree.ManagedFile,
+    bindings: *const mox.dsl.resolver.Resolver,
     force: bool,
     dry_run: bool,
     units: *std.ArrayList(mox.apply.drift.Unit),
@@ -1953,7 +1966,7 @@ fn omitFile(
     // A whole-file gate off means "no file here on this machine"; an empty
     // render of an ungated template means "nothing left to write". Only the
     // latter can be kept as an empty file, so only it earns the keep-empty hint.
-    const gated = (mox.compose.wholeFileGateAxisExpr(ctx.alloc, ctx.io, file) catch null) != null;
+    const gated = (mox.compose.wholeFileGateAxisExpr(ctx.alloc, ctx.io, file, bindings) catch null) != null;
 
     // Guard the live read, like every other live-read site: a FIFO/socket/
     // device/directory where a managed file was must never be opened (a FIFO
@@ -1988,7 +2001,7 @@ fn omitFile(
         } else {
             try ctx.out.print("  skipped {s} (composes to nothing)\n", .{shown});
         }
-        try warnBadWholeFileGateAxis(ctx, file);
+        try warnBadWholeFileGateAxis(ctx, file, bindings);
         return;
     }
 

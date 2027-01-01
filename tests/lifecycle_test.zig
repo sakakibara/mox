@@ -1516,6 +1516,24 @@ test "doctor: a gate that can never hold is a never-materializes advisory" {
     try std.testing.expectEqual(@as(u8, 1), r.rc);
 }
 
+test "doctor: a symlink's gates, in its own marker and in every alternative, are in the axis inventory" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const h = try testutil.setup(a, io, &tmp, .{ .create_repo_src = true, .os = "linux" });
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"x.json\"]\nsymlink = true\n\n[\"y.png\"]\nsymlink = true\n");
+    // Each links on a machine whose profile is work, so neither is a finding.
+    try writeRepo(io, &tmp, "repo/src/x.json", "# mox: when profile=work\n/tmp/mox-x\n");
+    try writeRepo(io, &tmp, "repo/src/y.png.d/os=linux.png", "# mox: when profile=work\n/tmp/mox-y\n");
+
+    const r = try h.run(&.{ "mox", "doctor" });
+    try std.testing.expect(std.mem.indexOf(u8, r.out, "never-materializes") == null);
+}
+
 test "doctor: a presence-fact gate is not a never-materializes false positive" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
