@@ -63,9 +63,30 @@ pub fn openWithReport(ctx: *app.Ctx, o: Open) !?Opened {
                 try ctx.err.print("mox: the state at {s} has no readable generation; run `mox doctor --fix`\n", .{context.paths.state_dir});
                 return null;
             }
+            try seedTombstones(ctx, r.draft);
             return .{ .draft = r.draft, .report = r.report };
         },
     }
+}
+
+/// Note in `st` what an earlier version's `mox remove` left of the links it
+/// released, from the tombstones of the repo's attributes and the private
+/// layer's (`Draft.seedTombstones`); left for a later run when either
+/// cannot be read.
+fn seedTombstones(ctx: *app.Ctx, st: *state.Draft) !void {
+    if (st.gen.tombstones_seeded) return;
+    const context = ctx.context.?;
+    var released: std.ArrayList([]const u8) = .empty;
+    for ([_][]const u8{ context.paths.repo_dir, context.paths.private_dir }) |dir| {
+        const attrs = mox.source.attributes.load(ctx.alloc, ctx.io, dir) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => return,
+        };
+        var it = attrs.map.iterator();
+        while (it.next()) |kv| if (kv.value_ptr.released)
+            try released.append(ctx.alloc, try mox.source.path.joinKeyOnto(ctx.alloc, context.paths.home, kv.key_ptr.*));
+    }
+    try st.seedTombstones(released.items);
 }
 
 /// Say why a step that waits for the readers could not take their lock, as
@@ -102,15 +123,17 @@ pub fn commit(ctx: *app.Ctx, st: *state.Draft, opts: state.recovery.CommitOption
     if (committed != null) {
         if (st.cleanup_warning) |w| try ctx.err.print("mox: warning: {s}\n", .{w});
         const home = if (ctx.context) |c| c.paths.home else "";
-        for (st.dropped.items) |x| try printDropped(ctx.out, display.of(x.live, home), x, false);
+        for (st.dropped.items) |x| try printDropped(ctx.out, display.of(x.live, home), x, home, false);
         st.dropped.clearRetainingCapacity();
     }
     return true;
 }
 
 /// The line naming what a snapshot left out of a file mox wrote a secret
-/// into.
-pub fn printDropped(out: *std.Io.Writer, shown: anytype, x: state.draft.Dropped, would: bool) !void {
+/// into, or of a link it keeps no target of, a path its reason names
+/// written `~` under `home`.
+pub fn printDropped(out: *std.Io.Writer, shown: anytype, x: state.draft.Dropped, home: []const u8, would: bool) !void {
+    if (x.link) |why| return mox.apply.snapshot.writeLinkNote(out, shown, why, home, would);
     try out.print("  {f}: {s} in the snapshot, since each may hold a secret mox wrote:", .{ shown, if (would) "would not keep" else "not kept" });
     if (x.lines > 0) try out.print(" {d} line(s)", .{x.lines});
     if (x.lines > 0 and x.slots > 0) try out.writeAll(" and");

@@ -33,8 +33,8 @@ pub const Ctx = struct {
 pub const Wrote = union(enum) {
     /// A whole file with this content hash; null when no record holds one.
     whole: ?[applied.hash_hex_len]u8,
-    /// A symlink to this target.
-    symlink: []const u8,
+    /// The symlink this record names.
+    symlink: applied.SymlinkRecord,
     /// A partially owned file: the program owns the rest of it.
     owned,
     /// A link mox planted that rollback put back: drift until applied again.
@@ -50,9 +50,9 @@ pub const Found = union(enum) {
 pub const Verdict = union(enum) {
     /// Still produced or managed: not a removal at all.
     kept,
-    /// The same file as a kept path (a case-only rename, a hard link):
+    /// The same file as this kept path (a case-only rename, a hard link):
     /// forget its records, remove nothing.
-    same_file,
+    same_file: []const u8,
     /// Matched by `.moxignore`: left alone, records and all.
     ignored,
     /// Below a symlinked directory: left in place, its records forgotten.
@@ -76,14 +76,14 @@ pub const Verdict = union(enum) {
 pub fn wroteOf(c: stale.Candidate) Wrote {
     return switch (c.kind) {
         .whole => .{ .whole = c.hash },
-        .symlink => if (c.rolled_back) .rolled_back else .{ .symlink = c.target },
+        .symlink => if (c.link.rolled_back) .rolled_back else .{ .symlink = c.link },
         .owned => .owned,
     };
 }
 
 pub fn judge(arena: std.mem.Allocator, io: Io, c: Ctx, live_path: []const u8, wrote: Wrote) !Verdict {
     if (c.keep) |k| if (k.contains(live_path)) return .kept;
-    if (c.kept) |k| if (stale.sameFile(io, live_path, k)) return .same_file;
+    if (c.kept) |k| if (stale.sameFile(io, live_path, k)) |twin| return .{ .same_file = twin };
     if (c.ruleset) |rs| {
         if (parent_link.underHome(live_path, c.home) and rs.isPathIgnored(try source_path.liveKeyRelToHome(arena, c.home, live_path), false)) return .ignored;
     }
@@ -99,7 +99,7 @@ pub fn judge(arena: std.mem.Allocator, io: Io, c: Ctx, live_path: []const u8, wr
     if (site == .symlink) {
         const target = site.symlink;
         return switch (wrote) {
-            .symlink => |want| if (applied.sameSymlinkTarget(target, want)) .{ .remove = .{ .link = target } } else .{ .drift = .{ .why = "points elsewhere", .found = .{ .link = target } } },
+            .symlink => |want| if (want.matches(target)) .{ .remove = .{ .link = target } } else .{ .drift = .{ .why = "points elsewhere", .found = .{ .link = target } } },
             .rolled_back => .{ .drift = .{ .why = "put back by rollback", .found = .{ .link = target } } },
             else => .{ .drift = .{ .why = "now a symlink", .found = .{ .link = target } } },
         };
@@ -120,8 +120,8 @@ pub fn judge(arena: std.mem.Allocator, io: Io, c: Ctx, live_path: []const u8, wr
 /// How `judge` rules on the symlink mox planted at `live_path`, now that a
 /// file belongs there; null when no record names a link mox planted.
 pub fn plantedLink(arena: std.mem.Allocator, io: Io, st: *const state.Draft, home: []const u8, live_path: []const u8) !?Verdict {
-    const target = (try st.plantedLink(live_path)) orelse return null;
-    return try judge(arena, io, .{ .home = home }, live_path, .{ .symlink = target });
+    _ = (try st.plantedLink(live_path)) orelse return null;
+    return try judge(arena, io, .{ .home = home }, live_path, .{ .symlink = st.readSymlink(live_path).? });
 }
 
 /// The bytes of the whole file mox wrote at `live_path`, now that a symlink
@@ -142,8 +142,8 @@ pub fn writtenFile(arena: std.mem.Allocator, io: Io, st: *const state.Draft, hom
 /// symlink, now that its source composes to nothing here; null when no
 /// record names a link mox applied there (one rollback put back is not).
 pub fn appliedLink(arena: std.mem.Allocator, io: Io, st: *const state.Draft, home: []const u8, live_path: []const u8) !?Verdict {
-    const target = st.readSymlink(live_path) orelse return null;
-    return try judge(arena, io, .{ .home = home }, live_path, .{ .symlink = target });
+    const rec = st.readSymlink(live_path) orelse return null;
+    return try judge(arena, io, .{ .home = home }, live_path, .{ .symlink = rec });
 }
 
 test "judge: the checks run in one order, keep first and the records last" {

@@ -2,16 +2,28 @@
 //! commit, and what that commit displaced.
 //!
 //! Path-valued strings are percent-encoded on disk. In memory a `paths`,
-//! `residue` or `generators` key is the live path itself; a `displaced` key
-//! is HOME-relative. A displaced directory's members are kept flat, each
-//! under its full key and naming the key of the tree it belongs to; on disk
-//! they are grouped into that directory's `tree`.
+//! `residue`, `link_residue` or `generators` key is the live path itself; a
+//! `displaced` key is HOME-relative. A displaced directory's members are
+//! kept flat, each under its full key and naming the key of the tree it
+//! belongs to; on disk they are grouped into that directory's `tree`.
+//!
+//! Version 3 keeps a link by the sha256 of its target (`applied.linkHash`),
+//! and its target only where no secret mox resolved built it; a displaced
+//! link kept with no target says why in `not_kept`, and in `not_kept_at`
+//! names the path whose record or residue gave that reason when it is not
+//! the link's own. Version 2,
+//! which an earlier mox wrote, is read too: its link records are read
+//! unmarked, their targets dropped; its displaced links and planted notes
+//! keep their targets, and having no sha256 marks them an earlier mox's.
 
 const std = @import("std");
 const json = @import("json");
 const applied = @import("../apply/applied.zig");
 
-pub const version: i128 = 2;
+pub const version: i128 = 3;
+
+/// The earliest version `parse` reads.
+pub const oldest_read: i128 = 2;
 pub const Hex = [applied.hash_hex_len]u8;
 
 pub const Kind = enum { apply, rollback, commit, remove, doctor, private, uninstall, recovered };
@@ -33,9 +45,18 @@ pub const OwnedRec = struct {
     secret_paths: []const []const u8 = &.{},
 };
 
+/// A link record: `sha256` of the target mox planted; `target` set when it
+/// resolved no secret into it, `secret` when it did; neither when an earlier
+/// version recorded it.
 pub const LinkRec = struct {
-    target: []const u8,
+    sha256: Hex,
+    target: ?[]const u8 = null,
+    secret: bool = false,
     rolled_back: bool = false,
+
+    pub fn mark(l: LinkRec) applied.LinkMark {
+        return applied.LinkMark.of(l.target, l.secret);
+    }
 };
 
 pub const PathEntry = struct {
@@ -46,6 +67,12 @@ pub const PathEntry = struct {
     owned: ?OwnedRec = null,
     link: ?LinkRec = null,
 };
+
+/// The link record `e` holds, as readers compare with it.
+pub fn linkRecordOf(e: PathEntry) ?applied.SymlinkRecord {
+    const l = e.link orelse return null;
+    return .{ .sha256 = l.sha256, .target = l.target, .secret = l.secret, .rolled_back = l.rolled_back, .part = e.part };
+}
 
 pub const GeneratorEntry = struct {
     part: Hex,
@@ -62,10 +89,33 @@ pub const PartInfo = struct { repo: []const u8, home: []const u8 };
 
 pub const EntryType = enum { file, link, dir };
 
+/// A note that the link a displaced entry keeps is one mox planted, under
+/// `part`: by `sha256`, with `target` only when the entry keeps it. An
+/// earlier version's note has `target` and no `sha256`.
 pub const Planted = struct {
     live: []const u8,
-    target: []const u8,
     part: Hex,
+    sha256: ?Hex = null,
+    target: ?[]const u8 = null,
+
+    /// The sha256 of the link it notes.
+    pub fn hash(p: Planted) Hex {
+        return p.sha256 orelse applied.linkHash(p.target.?);
+    }
+};
+
+/// That a link at a path is not vouched for as one no secret built, though
+/// no link record there says so: what a link record that did not vouch for
+/// its link leaves when it goes while the link stands, or when another
+/// kind's record replaces it through the link; what a restore of a link an
+/// earlier version kept leaves where no record says mox planted it; what is
+/// noted before mox plants a link from a secret. It holds the hash of the
+/// target and whether a secret built it, and stays, even where no symlink
+/// stands any more, until a link record is written at its path or another
+/// kind's record where no symlink stands.
+pub const LinkResidue = struct {
+    sha256: Hex,
+    secret: bool = false,
 };
 
 /// Which rule masked a copy that records no slots.
@@ -74,18 +124,35 @@ pub const MaskedBy = enum {
     owned,
 };
 
-/// Why a displaced file's content was not kept.
+/// Why a displaced entry's content was not kept, the stronger first.
 pub const NotKept = enum {
-    /// No line of it could be kept without a secret mox wrote.
+    /// A file: no line of it could be kept without a secret mox wrote. A
+    /// link: its target held a secret mox resolved.
     secret,
+    /// A link whose target is one mox planted from a secret elsewhere.
+    secret_target,
+    /// A link an earlier mox recorded without saying whether a secret built
+    /// it.
+    unmarked,
+    /// A link a link residue that says no more stood for: an earlier mox
+    /// kept a link there without saying whether a secret built it.
+    unmarked_residue,
 };
+
+/// Why a link is not kept, and `at`, the path whose link record or residue
+/// says so when it is not the link's own: one that names the same link.
+pub const LinkReason = struct { why: NotKept, at: ?[]const u8 = null };
 
 /// One displaced entry, flat: `root` is the key of the directory tree it was
 /// captured in, null for an entry of its own. A file has a `blob`, or a
 /// `not_kept` reason and none. A masked copy of a file mox wrote a secret
 /// into names the offset of each secret marker it wrote in `slots` and
 /// counts the lines it wrote as a line marker in `lines_not_kept`;
-/// `masked` names a copy masked by a rule that records no slots.
+/// `masked` names a copy masked by a rule that records no slots. A link has
+/// the `sha256` of its target and the `target`, or a `not_kept` reason and
+/// no target, and `not_kept_at` when another path's record or residue gave
+/// the reason (`LinkReason`); one an earlier version kept has a `target`
+/// and no `sha256`.
 pub const Displaced = struct {
     type: EntryType,
     blob: ?Hex = null,
@@ -93,6 +160,8 @@ pub const Displaced = struct {
     lines_not_kept: u32 = 0,
     masked: ?MaskedBy = null,
     not_kept: ?NotKept = null,
+    not_kept_at: ?[]const u8 = null,
+    sha256: ?Hex = null,
     target: ?[]const u8 = null,
     mode: ?u32 = null,
     planted: ?Planted = null,
@@ -104,6 +173,12 @@ pub fn Map(comptime T: type) type {
 }
 
 pub const Generation = struct {
+    /// The version it was read at, or this one for one this version made.
+    read_as: i128 = version,
+    /// The tombstones an earlier version left have been noted as link
+    /// residue (`Draft.seedTombstones`): never in a generation of version
+    /// 2, nor in one written over it before they were.
+    tombstones_seeded: bool = true,
     id: []const u8,
     parent: ?[]const u8 = null,
     kind: Kind,
@@ -113,6 +188,7 @@ pub const Generation = struct {
     flags: Map(Flags) = .empty,
     paths: Map(PathEntry) = .empty,
     residue: Map(Hex) = .empty,
+    link_residue: Map(LinkResidue) = .empty,
     generators: Map(GeneratorEntry) = .empty,
     displaced: Map(Displaced) = .empty,
 
@@ -123,6 +199,7 @@ pub const Generation = struct {
         out.flags = try g.flags.clone(arena);
         out.paths = try g.paths.clone(arena);
         out.residue = try g.residue.clone(arena);
+        out.link_residue = try g.link_residue.clone(arena);
         out.generators = try g.generators.clone(arena);
         out.displaced = try g.displaced.clone(arena);
         return out;
@@ -141,11 +218,13 @@ pub fn parse(arena: std.mem.Allocator, bytes: []const u8, unread: ?*Unread) Pars
     if (root != .object) return malformed(unread);
     const o = root.object;
     const ver = intOf(o.get("v")) orelse return malformed(unread);
-    if (ver != version) {
+    if (ver < oldest_read or ver > version) {
         if (unread) |u| u.* = .{ .newer = ver };
         return error.Malformed;
     }
     var g: Generation = .{
+        .read_as = ver,
+        .tombstones_seeded = ver >= 3 and (boolOf(o.get("tombstones_seeded")) orelse false),
         .id = strOf(o.get("id")) orelse return malformed(unread),
         .parent = try optStr(o.get("parent"), unread),
         .kind = enumOf(Kind, o.get("kind")) orelse return malformed(unread),
@@ -173,12 +252,16 @@ pub fn parse(arena: std.mem.Allocator, bytes: []const u8, unread: ?*Unread) Pars
         var it = m.iterator();
         while (it.next()) |e| {
             const po = (try objOf(e.value_ptr.*)) orelse return error.Malformed;
-            try g.paths.put(arena, try decodeKey(arena, e.key_ptr.*), try parsePathEntry(arena, po));
+            try g.paths.put(arena, try decodeKey(arena, e.key_ptr.*), try parsePathEntry(arena, po, ver));
         }
     }
     if (try objOf(o.get("residue"))) |m| {
         var it = m.iterator();
         while (it.next()) |e| try g.residue.put(arena, try decodeKey(arena, e.key_ptr.*), try hexOf(e.value_ptr.*));
+    }
+    if (try objOf(o.get("link_residue"))) |m| {
+        var it = m.iterator();
+        while (it.next()) |e| try g.link_residue.put(arena, try decodeKey(arena, e.key_ptr.*), try parseLinkResidue(e.value_ptr.*));
     }
     if (try objOf(o.get("generators"))) |m| {
         var it = m.iterator();
@@ -216,14 +299,15 @@ fn malformed(unread: ?*Unread) ParseError {
     return error.Malformed;
 }
 
-fn parsePathEntry(arena: std.mem.Allocator, o: json.ObjectMap) ParseError!PathEntry {
+/// One `paths` member of a generation of version `ver`.
+fn parsePathEntry(arena: std.mem.Allocator, o: json.ObjectMap, ver: i128) ParseError!PathEntry {
     const e: PathEntry = .{
         .part = try hexOf(o.get("part") orelse return error.Malformed),
         .source_key = try optPath(arena, o.get("source_key")),
         .kind = enumOf(RecordKind, o.get("kind")) orelse return error.Malformed,
         .file = try parseFile(o.get("file")),
         .owned = try parseOwned(arena, o.get("owned")),
-        .link = try parseLink(arena, o.get("link")),
+        .link = try parseLink(arena, o.get("link"), ver),
     };
     const present: usize = @as(usize, @intFromBool(e.file != null)) + @intFromBool(e.owned != null) + @intFromBool(e.link != null);
     if (present != 1) return error.Malformed;
@@ -257,9 +341,28 @@ fn parseOwned(arena: std.mem.Allocator, v: ?json.Value) ParseError!?OwnedRec {
     };
 }
 
-fn parseLink(arena: std.mem.Allocator, v: ?json.Value) ParseError!?LinkRec {
+/// A link record; one of version 2 is read unmarked, its target hashed and
+/// dropped.
+fn parseLink(arena: std.mem.Allocator, v: ?json.Value, ver: i128) ParseError!?LinkRec {
     const o = (try objOf(v)) orelse return null;
-    return .{ .target = try pathStr(arena, o.get("target")), .rolled_back = boolOf(o.get("rolled_back")) orelse false };
+    const rolled_back = boolOf(o.get("rolled_back")) orelse false;
+    if (ver < 3) return .{ .sha256 = applied.linkHash(try pathStr(arena, o.get("target"))), .rolled_back = rolled_back };
+    const l: LinkRec = .{
+        .sha256 = try hexOf(o.get("sha256") orelse return error.Malformed),
+        .target = try optPath(arena, o.get("target")),
+        .secret = if (o.get("secret")) |s| (if (s == .bool) s.bool else return error.Malformed) else false,
+        .rolled_back = rolled_back,
+    };
+    if (l.target != null and l.secret) return error.Malformed;
+    return l;
+}
+
+pub fn parseLinkResidue(v: json.Value) ParseError!LinkResidue {
+    if (v != .object) return error.Malformed;
+    return .{
+        .sha256 = try hexOf(v.object.get("sha256") orelse return error.Malformed),
+        .secret = if (v.object.get("secret")) |s| (if (s == .bool) s.bool else return error.Malformed) else false,
+    };
 }
 
 fn offsetList(arena: std.mem.Allocator, v: ?json.Value) ParseError![]const u64 {
@@ -292,6 +395,8 @@ fn parseDisplaced(arena: std.mem.Allocator, o: json.ObjectMap, root: ?[]const u8
             else => return error.Malformed,
         } else null,
         .not_kept = if (o.get("not_kept")) |v| enumOf(NotKept, v) orelse return error.Malformed else null,
+        .not_kept_at = try optPath(arena, o.get("not_kept_at")),
+        .sha256 = try optHex(o.get("sha256")),
         .target = try optPath(arena, o.get("target")),
         .mode = if (o.get("mode")) |m| switch (m) {
             .null => null,
@@ -301,8 +406,20 @@ fn parseDisplaced(arena: std.mem.Allocator, o: json.ObjectMap, root: ?[]const u8
         .root = root,
     };
     if (try objOf(o.get("planted"))) |p| {
-        d.planted = .{ .live = try pathStr(arena, p.get("live")), .target = try pathStr(arena, p.get("target")), .part = try hexOf(p.get("part") orelse return error.Malformed) };
+        d.planted = .{
+            .live = try pathStr(arena, p.get("live")),
+            .part = try hexOf(p.get("part") orelse return error.Malformed),
+            .sha256 = try optHex(p.get("sha256")),
+            .target = try optPath(arena, p.get("target")),
+        };
+        if (d.planted.?.sha256 == null and d.planted.?.target == null) return error.Malformed;
     }
+    // A link keeps its target, or says why not by the hash it keeps.
+    if (d.type == .link) {
+        if (d.target == null and d.not_kept == null) return error.Malformed;
+        if (d.not_kept != null and (d.target != null or d.sha256 == null)) return error.Malformed;
+    }
+    if (d.not_kept_at != null and (d.type != .link or d.not_kept == null)) return error.Malformed;
     return d;
 }
 
@@ -315,6 +432,7 @@ pub fn serialize(arena: std.mem.Allocator, g: Generation) ![]const u8 {
     try root.put(arena, "kind", .{ .string = @tagName(g.kind) });
     try root.put(arena, "run_kind", .{ .string = @tagName(g.run_kind) });
     try root.put(arena, "undoes", optString(g.undoes));
+    if (g.tombstones_seeded) try root.put(arena, "tombstones_seeded", .{ .bool = true });
 
     var parts: json.ObjectMap = .empty;
     for (g.parts.keys(), g.parts.values()) |k, p| {
@@ -336,6 +454,10 @@ pub fn serialize(arena: std.mem.Allocator, g: Generation) ![]const u8 {
     var residue: json.ObjectMap = .empty;
     for (g.residue.keys(), g.residue.values()) |k, h| try residue.put(arena, try encodeKey(arena, k), .{ .string = try arena.dupe(u8, &h) });
     try root.put(arena, "residue", .{ .object = residue });
+
+    var link_residue: json.ObjectMap = .empty;
+    for (g.link_residue.keys(), g.link_residue.values()) |k, r| try link_residue.put(arena, try encodeKey(arena, k), try linkResidueValue(arena, r));
+    try root.put(arena, "link_residue", .{ .object = link_residue });
 
     var gens: json.ObjectMap = .empty;
     for (g.generators.keys(), g.generators.values()) |k, e| try gens.put(arena, try encodeKey(arena, k), try generatorValue(arena, e));
@@ -421,8 +543,17 @@ fn ownedValue(arena: std.mem.Allocator, r: OwnedRec) !json.Value {
 
 fn linkValue(arena: std.mem.Allocator, l: LinkRec) !json.Value {
     var o: json.ObjectMap = .empty;
-    try o.put(arena, "target", .{ .string = try applied.pctEncode(arena, l.target) });
+    try o.put(arena, "sha256", .{ .string = try arena.dupe(u8, &l.sha256) });
+    if (l.target) |t| try o.put(arena, "target", .{ .string = try applied.pctEncode(arena, t) });
+    if (l.secret) try o.put(arena, "secret", .{ .bool = true });
     try o.put(arena, "rolled_back", .{ .bool = l.rolled_back });
+    return .{ .object = o };
+}
+
+pub fn linkResidueValue(arena: std.mem.Allocator, r: LinkResidue) !json.Value {
+    var o: json.ObjectMap = .empty;
+    try o.put(arena, "sha256", .{ .string = try arena.dupe(u8, &r.sha256) });
+    if (r.secret) try o.put(arena, "secret", .{ .bool = true });
     return .{ .object = o };
 }
 
@@ -458,12 +589,15 @@ fn displacedFields(arena: std.mem.Allocator, d: Displaced) !json.ObjectMap {
     if (d.lines_not_kept > 0) try o.put(arena, "lines_not_kept", .{ .integer = d.lines_not_kept });
     if (d.masked) |m| try o.put(arena, "masked", .{ .string = @tagName(m) });
     if (d.not_kept) |n| try o.put(arena, "not_kept", .{ .string = @tagName(n) });
+    if (d.not_kept_at) |p| try o.put(arena, "not_kept_at", .{ .string = try applied.pctEncode(arena, p) });
+    if (d.sha256) |h| try o.put(arena, "sha256", .{ .string = try arena.dupe(u8, &h) });
     if (d.target) |t| try o.put(arena, "target", .{ .string = try applied.pctEncode(arena, t) });
     if (d.mode) |m| try o.put(arena, "mode", .{ .integer = m });
     if (d.planted) |p| {
         var po: json.ObjectMap = .empty;
         try po.put(arena, "live", .{ .string = try applied.pctEncode(arena, p.live) });
-        try po.put(arena, "target", .{ .string = try applied.pctEncode(arena, p.target) });
+        if (p.sha256) |h| try po.put(arena, "sha256", .{ .string = try arena.dupe(u8, &h) });
+        if (p.target) |t| try po.put(arena, "target", .{ .string = try applied.pctEncode(arena, t) });
         try po.put(arena, "part", .{ .string = try arena.dupe(u8, &p.part) });
         try o.put(arena, "planted", .{ .object = po });
     }
@@ -618,15 +752,21 @@ test "generation: serialize then parse round-trips every map, members grouped un
     try g.parts.put(a, &h, .{ .repo = "/r e", .home = "/h" });
     try g.flags.put(a, &h, .{ .expects_private = true, .tombstones_seen = &.{"/h/.t"} });
     try g.paths.put(a, "/h/.a b", .{ .part = h, .source_key = "src/.a b", .kind = .file, .file = .{ .sha256 = h, .cache_blob = h } });
-    try g.paths.put(a, "/h/link", .{ .part = h, .kind = .link, .link = .{ .target = "/t" } });
+    try g.paths.put(a, "/h/link", .{ .part = h, .kind = .link, .link = .{ .sha256 = applied.linkHash("/t"), .target = "/t" } });
+    try g.paths.put(a, "/h/secret", .{ .part = h, .kind = .link, .link = .{ .sha256 = h, .secret = true, .rolled_back = true } });
+    try g.paths.put(a, "/h/unmarked", .{ .part = h, .kind = .link, .link = .{ .sha256 = h } });
     try g.residue.put(a, "/h/.gone", h);
+    try g.link_residue.put(a, "/h/released", .{ .sha256 = h, .secret = true });
     try g.generators.put(a, "/h/gen", .{ .part = h, .produced = &.{ "/h/a", "/h/b" } });
     try g.displaced.put(a, "d", .{ .type = .dir, .mode = 0o700 });
     try g.displaced.put(a, "d/f", .{ .type = .file, .blob = h, .mode = 0o644, .root = "d" });
     try g.displaced.put(a, "d/s", .{ .type = .file, .not_kept = .secret, .mode = 0o600, .root = "d" });
     try g.displaced.put(a, "d/m", .{ .type = .file, .blob = h, .slots = &.{ 4, 40 }, .lines_not_kept = 2, .root = "d" });
     try g.displaced.put(a, "own", .{ .type = .file, .blob = h, .masked = .owned });
-    try g.displaced.put(a, "l", .{ .type = .link, .target = "/x", .planted = .{ .live = "/h/l", .target = "/x", .part = h } });
+    try g.displaced.put(a, "l", .{ .type = .link, .sha256 = applied.linkHash("/x"), .target = "/x", .planted = .{ .live = "/h/l", .sha256 = applied.linkHash("/x"), .target = "/x", .part = h } });
+    try g.displaced.put(a, "ls", .{ .type = .link, .sha256 = h, .not_kept = .unmarked, .planted = .{ .live = "/h/ls", .sha256 = h, .part = h } });
+    try g.displaced.put(a, "la", .{ .type = .link, .sha256 = h, .not_kept = .secret, .not_kept_at = "/h/alias" });
+    try g.displaced.put(a, "legacy", .{ .type = .link, .target = "/old", .planted = .{ .live = "/h/legacy", .target = "/old", .part = h } });
 
     const bytes = try serialize(a, g);
     const back = try parse(a, bytes, null);
@@ -641,7 +781,50 @@ test "generation: serialize then parse round-trips every map, members grouped un
     try std.testing.expect(back.displaced.get("d/f").?.masked == null);
     try std.testing.expectEqualStrings("/r e", back.parts.get(&h).?.repo);
     try std.testing.expect(back.paths.get("/h/link").?.kind == .link);
+    try std.testing.expect(back.paths.get("/h/link").?.link.?.mark() == .plain);
+    try std.testing.expect(back.paths.get("/h/secret").?.link.?.mark() == .secret);
+    try std.testing.expect(back.paths.get("/h/secret").?.link.?.rolled_back);
+    try std.testing.expect(back.paths.get("/h/unmarked").?.link.?.mark() == .unmarked);
+    try std.testing.expect(back.link_residue.get("/h/released").?.secret);
+    try std.testing.expect(back.displaced.get("ls").?.not_kept.? == .unmarked);
+    try std.testing.expect(back.displaced.get("ls").?.target == null);
+    try std.testing.expect(back.displaced.get("ls").?.planted.?.target == null);
+    try std.testing.expectEqualStrings("/h/alias", back.displaced.get("la").?.not_kept_at.?);
+    try std.testing.expect(back.displaced.get("legacy").?.sha256 == null);
+    try std.testing.expectEqualSlices(u8, &applied.linkHash("/old"), &back.displaced.get("legacy").?.planted.?.hash());
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"tree\"") != null);
+}
+
+test "generation: version 2 is read, its link records unmarked with their targets dropped, and its displaced links kept as an earlier version's" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const part = &@as([64]u8, @splat('0'));
+    const v2 = "{\"v\":2,\"id\":\"20260101T000000Z\",\"kind\":\"apply\",\"run_kind\":\"apply\"," ++
+        "\"paths\":{\"/h/l\":{\"part\":\"" ++ part ++ "\",\"kind\":\"link\",\"link\":{\"target\":\"/sec%20ret\",\"rolled_back\":true}}}," ++
+        "\"displaced\":{\"l\":{\"type\":\"link\",\"target\":\"/sec%20ret\",\"planted\":{\"live\":\"/h/l\",\"target\":\"/sec%20ret\",\"part\":\"" ++ part ++ "\"}}}}";
+    const g = try parse(a, v2, null);
+    try std.testing.expect(!g.tombstones_seeded);
+    const l = g.paths.get("/h/l").?.link.?;
+    try std.testing.expect(l.mark() == .unmarked and l.rolled_back);
+    try std.testing.expectEqualSlices(u8, &applied.linkHash("/sec ret"), &l.sha256);
+    const d = g.displaced.get("l").?;
+    try std.testing.expect(d.sha256 == null);
+    try std.testing.expectEqualStrings("/sec ret", d.target.?);
+    try std.testing.expectEqualStrings("/sec ret", d.planted.?.target.?);
+    const bytes = try serialize(a, g);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"v\":3") != null);
+    const back = try parse(a, bytes, null);
+    try std.testing.expect(!back.tombstones_seeded);
+    var seeded = back;
+    seeded.tombstones_seeded = true;
+    try std.testing.expect((try parse(a, try serialize(a, seeded), null)).tombstones_seeded);
+    try std.testing.expect(back.paths.get("/h/l").?.link.?.mark() == .unmarked);
+    try std.testing.expect(back.displaced.get("l").?.sha256 == null);
+    try std.testing.expectEqualStrings("/sec ret", back.displaced.get("l").?.target.?);
+    var paths_only = back;
+    paths_only.displaced = .empty;
+    try std.testing.expect(std.mem.indexOf(u8, try serialize(a, paths_only), "sec") == null);
 }
 
 test "generation: a newer version is reported, and a path with no part, no kind, or a kind with no matching record is malformed" {
@@ -649,11 +832,24 @@ test "generation: a newer version is reported, and a path with no part, no kind,
     defer arena_state.deinit();
     const a = arena_state.allocator();
     var why: Unread = .malformed;
-    try std.testing.expectError(error.Malformed, parse(a, "{\"v\":3,\"id\":\"x\"}", &why));
-    try std.testing.expectEqual(@as(i128, 3), why.newer);
+    try std.testing.expectError(error.Malformed, parse(a, "{\"v\":4,\"id\":\"x\"}", &why));
+    try std.testing.expectEqual(@as(i128, 4), why.newer);
+    for ([_][]const u8{ "2", "3" }) |v| {
+        _ = try parse(a, try std.fmt.allocPrint(a, "{{\"v\":{s},\"id\":\"x\",\"kind\":\"apply\",\"run_kind\":\"apply\"}}", .{v}), &why);
+    }
     const part = "\"part\":\"" ++ &@as([64]u8, @splat('0')) ++ "\"";
     for ([_][]const u8{ "{\"kind\":\"file\"," ++ part ++ "}", "{\"kind\":\"file\",\"link\":{\"target\":\"/t\"}," ++ part ++ "}", "{\"kind\":\"link\",\"link\":{\"target\":\"/t\"}}", "{\"link\":{\"target\":\"/t\"}," ++ part ++ "}" }) |entry| {
         try std.testing.expectError(error.Malformed, parse(a, try std.fmt.allocPrint(a, "{{\"v\":2,\"id\":\"x\",\"kind\":\"apply\",\"run_kind\":\"apply\",\"paths\":{{\"/p\":{s}}}}}", .{entry}), &why));
         try std.testing.expect(why == .malformed);
+    }
+    // A version 3 link record needs its sha256, and is plain or secret, not
+    // both.
+    const sha = "\"sha256\":\"" ++ &@as([64]u8, @splat('0')) ++ "\"";
+    for ([_][]const u8{ "{\"target\":\"/t\"}", "{" ++ sha ++ ",\"target\":\"/t\",\"secret\":true}" }) |link| {
+        try std.testing.expectError(error.Malformed, parse(a, try std.fmt.allocPrint(a, "{{\"v\":3,\"id\":\"x\",\"kind\":\"apply\",\"run_kind\":\"apply\",\"paths\":{{\"/p\":{{\"kind\":\"link\",\"link\":{s},{s}}}}}}}", .{ link, part }), &why));
+    }
+    // A displaced link keeps its target, or says why not by its hash.
+    for ([_][]const u8{ "{" ++ sha ++ ",\"type\":\"link\"}", "{\"type\":\"link\",\"not_kept\":\"secret\"}", "{" ++ sha ++ ",\"type\":\"link\",\"not_kept\":\"secret\",\"target\":\"/t\"}", "{" ++ sha ++ ",\"type\":\"link\",\"target\":\"/t\",\"not_kept_at\":\"/a\"}" }) |entry| {
+        try std.testing.expectError(error.Malformed, parse(a, try std.fmt.allocPrint(a, "{{\"v\":3,\"id\":\"x\",\"kind\":\"apply\",\"run_kind\":\"apply\",\"displaced\":{{\"l\":{s}}}}}", .{entry}), &why));
     }
 }

@@ -30,8 +30,9 @@ fn list(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
 }
 
 /// Every entry generation `id` displaced, one per line: its key, its type,
-/// and the blob path of its content, that its content was not kept, or the
-/// target of its link; a directory's members follow it, indented.
+/// and the blob path of its content or that its content was not kept, or a
+/// link as `snapshot.LinkShown` names it; a directory's members follow it,
+/// indented.
 fn entries(ctx: *app.Ctx, st: *const mox.state.Draft, id: []const u8) !u8 {
     const g = (try st.displacedOf(id)) orelse {
         try ctx.err.print("mox snapshot: no snapshot '{s}' (see 'mox snapshot')\n", .{id});
@@ -42,18 +43,18 @@ fn entries(ctx: *app.Ctx, st: *const mox.state.Draft, id: []const u8) !u8 {
     for (keys) |key| {
         const d = g.displaced.get(key).?;
         if (d.root != null) continue;
-        try line(ctx, st, "", key, d);
+        try line(ctx, st, id, "", key, d);
         if (d.type != .dir) continue;
         for (keys) |member| {
             const m = g.displaced.get(member).?;
             const root = m.root orelse continue;
-            if (std.mem.eql(u8, root, key)) try line(ctx, st, "  ", member, m);
+            if (std.mem.eql(u8, root, key)) try line(ctx, st, id, "  ", member, m);
         }
     }
     return 0;
 }
 
-fn line(ctx: *app.Ctx, st: *const mox.state.Draft, indent: []const u8, key: []const u8, d: mox.state.generation.Displaced) !void {
+fn line(ctx: *app.Ctx, st: *const mox.state.Draft, id: []const u8, indent: []const u8, key: []const u8, d: mox.state.generation.Displaced) !void {
     switch (d.type) {
         .file => if (d.not_kept != null)
             try ctx.out.print("{s}{s} file not kept: every line may hold a secret mox wrote\n", .{ indent, key })
@@ -65,7 +66,7 @@ fn line(ctx: *app.Ctx, st: *const mox.state.Draft, indent: []const u8, key: []co
             try ctx.out.print("{s}{s} file {s} (masked: {d} secret slot(s), {d} line(s) not kept)\n", .{ indent, key, try st.blobPath(d.blob orelse return), d.slots.len, d.lines_not_kept })
         else
             try ctx.out.print("{s}{s} file {s}\n", .{ indent, key, try st.blobPath(d.blob orelse return) }),
-        .link => try ctx.out.print("{s}{s} link -> {s}\n", .{ indent, key, d.target orelse "" }),
+        .link => try ctx.out.print("{s}{s} {f}\n", .{ indent, key, mox.apply.snapshot.LinkShown{ .entry = d, .kept_in = st.keptIn(id), .key = key, .home = if (ctx.context) |c| c.paths.home else "" } }),
         .dir => try ctx.out.print("{s}{s} dir\n", .{ indent, key }),
     }
 }

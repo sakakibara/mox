@@ -1,10 +1,11 @@
 //! A normalized dump of what mox persists about what it applied, for tests.
 //!
 //! Tests and the differential gate read state only through this: per live
-//! path its recorded kinds and provenance, the generators' produced sets,
-//! the tombstone and private-layer flags answered for the parts asked about,
-//! and every snapshot's entries. A path is keyed by the sha256 of its live
-//! path, and content by its sha256, never by where the store keeps it.
+//! path its recorded kinds, provenance and link residue, the generators'
+//! produced sets, the tombstone and private-layer flags answered for the
+//! parts asked about, and every snapshot's entries. A path is keyed by the
+//! sha256 of its live path, and content by its sha256, never by where the
+//! store keeps it; a link by the sha256 of its target and its mark.
 
 const std = @import("std");
 const Io = std.Io;
@@ -45,7 +46,7 @@ pub const Owned = struct {
     own_paths: []const []const u8,
     secret_paths: []const []const u8,
 };
-pub const Link = struct { target: []const u8, rolled_back: bool };
+pub const Link = struct { sha256: Hex, mark: applied.LinkMark, rolled_back: bool };
 
 pub const Path = struct {
     key: Hex,
@@ -54,6 +55,7 @@ pub const Path = struct {
     link: ?Link = null,
     /// The provenance bytes, when any are kept for the path.
     provenance: ?[]const u8 = null,
+    link_residue: ?generation.LinkResidue = null,
 };
 
 pub const Generator = struct { key: Hex, produced: []const []const u8 };
@@ -63,13 +65,17 @@ pub const Seen = struct { part: usize, tombstone: []const u8, seen: bool };
 pub const EntryKind = enum { file, link, dir };
 
 /// One displaced entry, keyed HOME-relative; a directory's members are
-/// entries of their own.
+/// entries of their own. A link's `sha256` is its target's, and its
+/// `target` is set only when the snapshot kept it; one an earlier version
+/// kept is `earlier`, its target unread.
 pub const Entry = struct {
     key: []const u8,
     kind: EntryKind,
     sha256: ?Hex = null,
     mode: ?u32 = null,
     target: ?[]const u8 = null,
+    not_kept: ?generation.NotKept = null,
+    earlier: bool = false,
 };
 
 pub const Generation = struct { id: []const u8, entries: []const Entry };
@@ -122,7 +128,7 @@ pub fn load(arena: std.mem.Allocator, io: Io, opts: Options) !Dump {
         const p = try pathAt(arena, &paths, k);
         if (e.file) |f| p.file = .{ .sha256 = f.sha256, .cache = f.cache_blob };
         if (e.owned) |o| p.owned = .{ .mode = o.mode, .own_paths = o.own_paths, .secret_paths = o.secret_paths };
-        if (e.link) |l| p.link = .{ .target = l.target, .rolled_back = l.rolled_back };
+        if (e.link) |l| p.link = .{ .sha256 = l.sha256, .mark = l.mark(), .rolled_back = l.rolled_back };
         if (e.file) |f| if (f.provenance_blob) |h| {
             p.provenance = try blob.get(arena, io, store.blobs, h);
         };
@@ -131,6 +137,7 @@ pub fn load(arena: std.mem.Allocator, io: Io, opts: Options) !Dump {
         const p = try pathAt(arena, &paths, k);
         if (p.provenance == null) p.provenance = try blob.get(arena, io, store.blobs, h);
     }
+    for (g.link_residue.keys(), g.link_residue.values()) |k, r| (try pathAt(arena, &paths, k)).link_residue = r;
     const path_list = paths.values();
     std.mem.sort(Path, path_list, {}, struct {
         fn lt(_: void, a: Path, b: Path) bool {
@@ -177,9 +184,11 @@ pub fn load(arena: std.mem.Allocator, io: Io, opts: Options) !Dump {
                     .link => .link,
                     .dir => .dir,
                 },
-                .sha256 = d.blob,
+                .sha256 = if (d.type == .link) d.sha256 else d.blob,
                 .mode = if (d.type == .link) null else d.mode,
-                .target = d.target,
+                .target = if (d.sha256 != null) d.target else null,
+                .not_kept = d.not_kept,
+                .earlier = d.type == .link and d.sha256 == null,
             });
         }
         std.mem.sort(Entry, entries.items, {}, struct {
@@ -221,7 +230,10 @@ pub fn render(arena: std.mem.Allocator, d: Dump, t: anytype) ![]const u8 {
             try out.print(arena, "  file {s} cache {s}\n", .{ &f.sha256, if (f.cache) |c| &c else "none" });
         }
         if (p.link) |l| {
-            try out.print(arena, "  link {s}{s}\n", .{ try applied.pctEncode(arena, try t.apply(arena, l.target)), if (l.rolled_back) " rolled-back" else "" });
+            try out.print(arena, "  link {s} {t}{s}\n", .{ &l.sha256, l.mark, if (l.rolled_back) " rolled-back" else "" });
+        }
+        if (p.link_residue) |r| {
+            try out.print(arena, "  link-residue {s}{s}\n", .{ &r.sha256, if (r.secret) " secret" else "" });
         }
         if (p.owned) |o| {
             try out.print(arena, "  owned {t}", .{o.mode});
@@ -247,6 +259,8 @@ pub fn render(arena: std.mem.Allocator, d: Dump, t: anytype) ![]const u8 {
             if (e.sha256) |h| try out.print(arena, " {s}", .{&h});
             if (e.mode) |m| try out.print(arena, " {o}", .{m});
             if (e.target) |tg| try out.print(arena, " -> {s}", .{try applied.pctEncode(arena, try t.apply(arena, tg))});
+            if (e.not_kept) |n| try out.print(arena, " not-kept {t}", .{n});
+            if (e.earlier) try out.appendSlice(arena, " earlier");
             try out.append(arena, '\n');
         }
     }

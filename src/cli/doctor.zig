@@ -777,7 +777,7 @@ fn stateRows(ctx: *app.Ctx, st: *mox.state.Draft, report: mox.state.recovery.Rep
         try ctx.out.print("  quarantined {s}\n", .{q.path});
         for (q.displaced) |d| switch (d.type) {
             .file => try ctx.out.print("    displaced {s} file {s}\n", .{ d.key, d.where }),
-            .link => try ctx.out.print("    displaced {s} link -> {s}\n", .{ d.key, d.where }),
+            .link => try ctx.out.print("    displaced {s} {f}\n", .{ d.key, mox.apply.snapshot.LinkShown{ .entry = d.entry, .kept_in = .{ .journal = q.path }, .key = d.key, .home = if (ctx.context) |c| c.paths.home else "" } }),
             .dir => try ctx.out.print("    displaced {s} dir\n", .{d.key}),
         };
     }

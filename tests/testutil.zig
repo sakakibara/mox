@@ -229,6 +229,57 @@ pub fn editCurrent(h: Harness, edit: *const fn (std.mem.Allocator, *mox.state.ge
     try mox.state.recovery.writeGeneration(h.a, h.io, store, g);
 }
 
+/// Make `h`'s state what an earlier mox left: generation `id`, version 2,
+/// current, with `paths` and `displaced` as its maps' members, JSON in
+/// which `{part}` stands for this run's part.
+pub fn earlierState(h: Harness, id: []const u8, paths: []const u8, displaced: []const u8) !void {
+    try earlierGeneration(h, id, null, paths, displaced);
+    try Io.Dir.cwd().writeFile(h.io, .{ .sub_path = try std.fs.path.join(h.a, &.{ h.state, "v2", "current" }), .data = try std.fmt.allocPrint(h.a, "{s}\n", .{id}) });
+}
+
+/// Write generation `id`, version 2, as an earlier mox wrote it, with
+/// `parent`, and `paths` and `displaced` as in `earlierState`; `current`
+/// is left as it is.
+pub fn earlierGeneration(h: Harness, id: []const u8, parent: ?[]const u8, paths: []const u8, displaced: []const u8) !void {
+    try markState(h);
+    const part = try mox.state.draft.partOf(h.a, h.io, h.repo, h.home);
+    const hex = try h.a.dupe(u8, &part.hex);
+    const parent_json = if (parent) |p| try std.fmt.allocPrint(h.a, "\"{s}\"", .{p}) else "null";
+    const gen = try std.fmt.allocPrint(h.a, "{{\"v\":2,\"id\":\"{s}\",\"parent\":{s},\"kind\":\"apply\",\"run_kind\":\"apply\",\"undoes\":null,\"parts\":{{\"{s}\":{{\"repo\":\"{s}\",\"home\":\"{s}\"}}}},\"flags\":{{}},\"paths\":{{{s}}},\"residue\":{{}},\"generators\":{{}},\"displaced\":{{{s}}}}}\n", .{
+        id,
+        parent_json,
+        hex,
+        try mox.apply.applied.pctEncode(h.a, part.info.repo),
+        try mox.apply.applied.pctEncode(h.a, part.info.home),
+        try std.mem.replaceOwned(u8, h.a, paths, "{part}", hex),
+        try std.mem.replaceOwned(u8, h.a, displaced, "{part}", hex),
+    });
+    const gen_dir = try std.fs.path.join(h.a, &.{ h.state, "v2", "gen" });
+    try Io.Dir.cwd().createDirPath(h.io, gen_dir);
+    try Io.Dir.cwd().writeFile(h.io, .{ .sub_path = try std.fs.path.join(h.a, &.{ gen_dir, try std.fmt.allocPrint(h.a, "{s}.json", .{id}) }), .data = gen });
+}
+
+/// True when the filesystem holding `dir` folds case, as macOS and Windows
+/// volumes do by default.
+pub fn foldsCase(h: Harness, dir: []const u8) !bool {
+    const probe = try std.fs.path.join(h.a, &.{ dir, "CaseProbe" });
+    try Io.Dir.cwd().writeFile(h.io, .{ .sub_path = probe, .data = "" });
+    defer Io.Dir.cwd().deleteFile(h.io, probe) catch {};
+    Io.Dir.cwd().access(h.io, try std.fs.path.join(h.a, &.{ dir, "caseprobe" }), .{}) catch return false;
+    return true;
+}
+
+/// An earlier mox's record of a link at `live` to `target`, planted from
+/// the source keyed `key`, as a member of `earlierState`'s `paths`.
+pub fn earlierLink(h: Harness, live: []const u8, key: []const u8, target: []const u8, rolled_back: bool) ![]const u8 {
+    return std.fmt.allocPrint(h.a, "\"{s}\":{{\"part\":\"{{part}}\",\"source_key\":\"{s}\",\"kind\":\"link\",\"link\":{{\"target\":\"{s}\",\"rolled_back\":{}}}}}", .{
+        try mox.state.generation.encodeKey(h.a, live),
+        key,
+        try mox.apply.applied.pctEncode(h.a, target),
+        rolled_back,
+    });
+}
+
 /// `out` with the harness's temporary directory written as `<tmp>`, its full
 /// path in either separator and then its random name, so a short needle
 /// cannot match a path in it by chance, wherever the checkout lives.

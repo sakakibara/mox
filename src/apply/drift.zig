@@ -115,19 +115,19 @@ pub fn ownedFile(live_path: []const u8, class: owned_mod.Class, record: ?applied
 /// Symlink disposition, factored out so `status` and `apply` share one
 /// decision instead of two copies that can drift apart: absent is a fresh
 /// write; a live symlink matching the composed target is unchanged; one
-/// matching the last-applied record but not the current target is a safe
-/// reassert (the source moved on, nothing to protect), and so is a regular
-/// file that is the whole file mox last wrote there, unedited
+/// `recorded`, the last-applied record, matches but not the current target
+/// is a safe reassert (the source moved on, nothing to protect), and so is
+/// a regular file that is the whole file mox last wrote there, unedited
 /// (`file_unedited`: its source became a symlink); anything else (a live
 /// symlink pointing somewhere mox never recorded, an edited file, one mox
 /// never wrote, a directory or a special file where a link belongs) is
 /// drift.
-pub fn symlinkDisposition(site: applied.SymSite, recorded_target: ?[]const u8, target: []const u8, file_unedited: bool) applied.Disposition {
+pub fn symlinkDisposition(site: applied.SymSite, recorded: ?applied.SymlinkRecord, target: []const u8, file_unedited: bool) applied.Disposition {
     return switch (site) {
         .absent => .fresh_write,
         .symlink => |cur| blk: {
             if (applied.sameSymlinkTarget(cur, target)) break :blk .unchanged;
-            if (recorded_target) |rt| if (applied.sameSymlinkTarget(rt, cur)) break :blk .safe_overwrite;
+            if (recorded) |r| if (r.matches(cur)) break :blk .safe_overwrite;
             break :blk .drift;
         },
         .other => if (file_unedited) .safe_overwrite else .drift,
@@ -136,11 +136,11 @@ pub fn symlinkDisposition(site: applied.SymSite, recorded_target: ?[]const u8, t
 }
 
 /// Symlink drift: wraps `symlinkDisposition` into a report unit, null unless
-/// it is `.drift`. `first_contact` is true when there is no recorded target.
-pub fn symlink(live_path: []const u8, site: applied.SymSite, recorded_target: ?[]const u8, target: []const u8, file_unedited: bool) ?Unit {
-    if (symlinkDisposition(site, recorded_target, target, file_unedited) != .drift) return null;
+/// it is `.drift`. `first_contact` is true when there is no record.
+pub fn symlink(live_path: []const u8, site: applied.SymSite, recorded: ?applied.SymlinkRecord, target: []const u8, file_unedited: bool) ?Unit {
+    if (symlinkDisposition(site, recorded, target, file_unedited) != .drift) return null;
     const found: SymlinkFound = if (site == .symlink) .link else .not_link;
-    return .{ .path = live_path, .kind = .{ .symlink_target = found }, .first_contact = recorded_target == null };
+    return .{ .path = live_path, .kind = .{ .symlink_target = found }, .first_contact = recorded == null };
 }
 
 /// A generator's produced-set drift, already known to have happened
@@ -206,7 +206,9 @@ test "ownedFile: drift only, key spelled from the class, null for a secret whole
 test "symlinkDisposition: matches the disposition rules apply and status both classify by" {
     try testing.expectEqual(applied.Disposition.fresh_write, symlinkDisposition(.absent, null, "/repo/x", false));
     try testing.expectEqual(applied.Disposition.unchanged, symlinkDisposition(.{ .symlink = "/repo/x" }, null, "/repo/x", false));
-    try testing.expectEqual(applied.Disposition.safe_overwrite, symlinkDisposition(.{ .symlink = "/repo/old" }, "/repo/old", "/repo/new", false));
+    const old: applied.SymlinkRecord = .{ .sha256 = applied.linkHash("/repo/old"), .part = applied.contentHashHex("p") };
+    try testing.expectEqual(applied.Disposition.safe_overwrite, symlinkDisposition(.{ .symlink = "/repo/old" }, old, "/repo/new", false));
+    try testing.expectEqual(applied.Disposition.drift, symlinkDisposition(.{ .symlink = "/repo/other" }, old, "/repo/new", false));
     try testing.expectEqual(applied.Disposition.drift, symlinkDisposition(.{ .symlink = "/somewhere/else" }, null, "/repo/x", false));
     try testing.expectEqual(applied.Disposition.drift, symlinkDisposition(.directory, null, "/repo/x", false));
 }
@@ -217,14 +219,14 @@ test "symlinkDisposition: a file is replaced only when it is the whole file mox 
     try testing.expectEqual(applied.Disposition.drift, symlinkDisposition(.directory, null, "/repo/x", true));
 }
 
-test "symlink: drift only, first_contact from whether a target was ever recorded" {
+test "symlink: drift only, first_contact from whether a link was ever recorded" {
     try testing.expect(symlink("/h/l", .{ .symlink = "/repo/x" }, null, "/repo/x", false) == null);
 
     const foreign = symlink("/h/l", .{ .symlink = "/somewhere/else" }, null, "/repo/x", false).?;
     try testing.expectEqual(Kind{ .symlink_target = .link }, foreign.kind);
     try testing.expect(foreign.first_contact);
 
-    const moved = symlink("/h/l", .{ .symlink = "/somewhere/else" }, "/repo/old", "/repo/x", false).?;
+    const moved = symlink("/h/l", .{ .symlink = "/somewhere/else" }, .{ .sha256 = applied.linkHash("/repo/old"), .part = applied.contentHashHex("p") }, "/repo/x", false).?;
     try testing.expect(!moved.first_contact);
 }
 

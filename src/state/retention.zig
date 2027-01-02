@@ -192,9 +192,10 @@ pub fn stripRecords(arena: std.mem.Allocator, io: Io, store: Store, wait: ?lock.
     const inv = try inventory(arena, io, store);
     for (inv.gens) |l| {
         var g = l.gen;
-        if (g.paths.count() + g.residue.count() + g.generators.count() + g.flags.count() == 0) continue;
+        if (g.paths.count() + g.residue.count() + g.link_residue.count() + g.generators.count() + g.flags.count() == 0) continue;
         g.paths = .empty;
         g.residue = .empty;
+        g.link_residue = .empty;
         g.generators = .empty;
         g.flags = .empty;
         try fixParts(arena, &g, @as(generation.Hex, @splat('-')), .{ .repo = "", .home = "" });
@@ -403,4 +404,24 @@ test "afterCommit: while a reader holds the readers lock nothing is pruned or co
     _ = try afterCommit(a, io, store, 1, true);
     try std.testing.expect(try recovery.readGeneration(a, io, store, "20260101T000000Z", null) == null);
     try std.testing.expect(try blob.get(a, io, store.blobs, loose) == null);
+}
+
+test "stripRecords: every generation's records go, its link residue with them, and what it displaced stays" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const store = try Store.init(a, try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "state" }));
+    const h = @import("../apply/applied.zig").contentHashHex("x");
+    var g: Generation = .{ .id = "20260101T000000Z", .kind = .apply, .run_kind = .apply };
+    try g.link_residue.put(a, "/h/lnk", .{ .sha256 = h, .secret = true });
+    try g.displaced.put(a, "old", .{ .type = .link, .target = "/legacy" });
+    try recovery.writeGeneration(a, io, store, g);
+    try @import("durable.zig").writeFile(io, store.current, "20260101T000000Z\n");
+    try stripRecords(a, io, store, null);
+    const back = (try recovery.readGeneration(a, io, store, g.id, null)).?;
+    try std.testing.expectEqual(@as(usize, 0), back.link_residue.count());
+    try std.testing.expectEqualStrings("/legacy", back.displaced.get("old").?.target.?);
 }

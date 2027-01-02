@@ -266,11 +266,11 @@ test "state: a generation a newer mox wrote is refused" {
     const h = try setup(a, io, &tmp);
     try writeRepo(io, &tmp, "repo/src/.zshrc", "x\n");
     try writeRepo(io, &tmp, "state/v2/current", "20260101T000000Z\n");
-    try writeRepo(io, &tmp, "state/v2/gen/20260101T000000Z.json", "{\"v\":3}");
+    try writeRepo(io, &tmp, "state/v2/gen/20260101T000000Z.json", "{\"v\":4}");
     try testutil.markState(h);
     const r = try h.run(&.{ "mox", "apply" });
     try std.testing.expectEqual(@as(u8, 2), r.rc);
-    try std.testing.expect(contains(r.err, "state written by a newer mox (v3)"));
+    try std.testing.expect(contains(r.err, "state written by a newer mox (v4)"));
     try std.testing.expect(!exists(io, try h.liveOf(".zshrc")));
 }
 
@@ -536,7 +536,7 @@ test "state: doctor --fix on an exhausted chain quarantines a dead journal and r
     const cur = mox.state.recovery.parseCurrent(try read(io, a, try statePath(h, &.{ "v2", "current" }))).?;
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = try statePath(h, &.{ "v2", "gen", try std.fmt.allocPrint(a, "{s}.json", .{cur.id}) }), .data = "{ torn" });
     const fix = try h.run(&.{ "mox", "doctor", "--fix" });
-    const jname = try std.fmt.allocPrint(a, "{s}.jsonl", .{jid});
+    const jname = try std.fmt.allocPrint(a, "{s}.v3.jsonl", .{jid});
     try std.testing.expect(contains(fix.out, jname) or contains(fix.err, jname));
     try std.testing.expect(!exists(io, try statePath(h, &.{ "v2", "pending", jname })));
     try std.testing.expect(exists(io, try statePath(h, &.{ "v2", "quarantine", jname })));
@@ -646,7 +646,7 @@ test "snapshot: a refused link restore names the target the link held, not a cop
     try Io.Dir.cwd().symLink(io, "/tmp/mox-user-target", try h.liveOf(".lnk"), .{});
     const rb = try h.run(&.{ "mox", "rollback" });
     try std.testing.expectEqual(@as(u8, 1), rb.rc);
-    try std.testing.expect(contains(rb.err, "the link it held points to /tmp/mox-held-target"));
+    try std.testing.expect(contains(rb.err, "; link -> /tmp/mox-held-target)"));
     try std.testing.expect(!contains(rb.err, "snapshot copy is at /tmp/mox-held-target"));
 }
 
@@ -996,16 +996,16 @@ test "state: mv and export run the start checks, refusing a state a newer mox wr
     const h = try setup(a, io, &tmp);
     try writeRepo(io, &tmp, "repo/src/.zshrc", "x\n");
     try writeRepo(io, &tmp, "state/v2/current", "20260101T000000Z\n");
-    try writeRepo(io, &tmp, "state/v2/gen/20260101T000000Z.json", "{\"v\":3}");
+    try writeRepo(io, &tmp, "state/v2/gen/20260101T000000Z.json", "{\"v\":4}");
     try testutil.markState(h);
     const mv = try h.run(&.{ "mox", "mv", ".zshrc", ".zshrc2" });
     try std.testing.expectEqual(@as(u8, 2), mv.rc);
-    try std.testing.expect(contains(mv.err, "state written by a newer mox (v3)"));
+    try std.testing.expect(contains(mv.err, "state written by a newer mox (v4)"));
     try std.testing.expect(exists(io, try h.srcOf(".zshrc")));
     const out = try std.fs.path.join(a, &.{ h.root, "export-out" });
     const ex = try h.run(&.{ "mox", "export", out });
     try std.testing.expectEqual(@as(u8, 2), ex.rc);
-    try std.testing.expect(contains(ex.err, "state written by a newer mox (v3)"));
+    try std.testing.expect(contains(ex.err, "state written by a newer mox (v4)"));
 }
 
 fn generationIds(h: Harness) ![]const []const u8 {
@@ -2613,14 +2613,13 @@ test "diff: a link mox planted that apply removes or replaces with a file shows 
     try std.testing.expect(contains(d.out, "@@ -1,1 +1,0 @@\n-" ++ redacted_line ++ "\n"));
     try std.testing.expect(contains(d.out, "@@ -1,1 +1,1 @@\n-" ++ redacted_line ++ "\n+now a file\n"));
 
-    // The link rollback puts back where the file now belongs.
+    // The snapshot keeps no target of either link, so rollback puts neither
+    // back.
     try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
-    _ = try h.run(&.{ "mox", "rollback" });
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    _ = try Io.Dir.cwd().readLink(io, try h.liveOf("lnk"), &buf);
-    const back = try h.run(&.{ "mox", "diff" });
-    try std.testing.expect(!contains(back.out, "LINKSECRET42"));
-    try std.testing.expect(contains(back.out, "-" ++ redacted_line ++ "\n+now a file\n"));
+    const rb = try h.run(&.{ "mox", "rollback" });
+    try std.testing.expectEqual(@as(u8, 1), rb.rc);
+    try std.testing.expect(!contains(rb.err, "LINKSECRET42"));
+    try std.testing.expectEqualStrings("now a file\n", try read(io, a, try h.liveOf("lnk")));
 }
 
 test "diff: the old line of any link is a redacted line, a link `mox remove` released and one the user made included" {
@@ -2650,6 +2649,1385 @@ test "diff: the old line of any link is a redacted line, a link `mox remove` rel
     const made = try h.run(&.{ "mox", "diff" });
     try std.testing.expect(!contains(made.out, "/nonexistent/mine"));
     try std.testing.expect(contains(made.out, "@@ -1,1 +1,1 @@\n-" ++ redacted_line ++ "\n+symlink -> /nonexistent/plain\n"));
+}
+
+/// A darwin machine whose `name` is a link mox planted from a source whose
+/// target holds the secret a file holds, with the secret's reference and
+/// that file.
+fn secretLink(a: std.mem.Allocator, io: Io, tmp: *std.testing.TmpDir, value: []const u8, name: []const u8) !struct { h: Harness, ref: []const u8, path: []const u8 } {
+    const h = try testutil.setup(a, io, tmp, .{ .create_repo_src = true, .os = "darwin" });
+    const path = try std.fs.path.join(a, &.{ h.root, "sec" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = value });
+    const ref = try std.fmt.allocPrint(a, "<secret:file://{s}>", .{path});
+    try writeRepo(io, tmp, "repo/.mox/attributes.toml", try std.fmt.allocPrint(a, "[\"{s}\"]\nsymlink = true\n", .{name}));
+    try writeRepo(io, tmp, try std.fmt.allocPrint(a, "repo/src/{s}", .{name}), try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{ref}));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    return .{ .h = h, .ref = ref, .path = path };
+}
+
+fn linkTargetOf(io: Io, a: std.mem.Allocator, path: []const u8) ![]const u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try Io.Dir.cwd().readLink(io, path, &buf);
+    return a.dupe(u8, buf[0..n]);
+}
+
+/// What a run says of a link whose copy the snapshot keeps no target of,
+/// mox having planted it from a secret.
+const link_not_kept = "  the snapshot keeps no target for ~/lnk: its target held a secret mox resolved, so rollback cannot restore it\n";
+
+test "state: a link target resolved from a secret is kept nowhere in the state, applied, re-pointed, rotated or over a directory" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try secretLink(a, io, &tmp, "LNKSTATE-v1-a1b2", "lnk");
+    const h = s.h;
+    try std.testing.expect(!try stateHolds(h, "LNKSTATE-v1-a1b2"));
+
+    try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/y\n", .{s.ref}));
+    const dry = try h.run(&.{ "mox", "apply", "--dry-run" });
+    try std.testing.expectEqual(@as(u8, 0), dry.rc);
+    try std.testing.expect(contains(dry.out, try tilde(a, "  the snapshot would not keep a target for ~/lnk: its target held a secret mox resolved, so rollback cannot restore it\n")));
+    const repoint = try h.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 0), repoint.rc);
+    try std.testing.expect(contains(repoint.out, try tilde(a, link_not_kept)));
+    try std.testing.expect(!try stateHolds(h, "LNKSTATE-v1-a1b2"));
+
+    try rotate(io, s.path, "LNKSTATE-v2-c3d4");
+    const rotated = try h.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 0), rotated.rc);
+    try std.testing.expect(contains(rotated.out, try tilde(a, link_not_kept)));
+    try std.testing.expect(!try stateHolds(h, "LNKSTATE-v1-a1b2"));
+    try std.testing.expect(!try stateHolds(h, "LNKSTATE-v2-c3d4"));
+
+    try Io.Dir.cwd().deleteFile(io, try h.liveOf("lnk"));
+    try writeRepo(io, &tmp, "home/lnk/inside.txt", "kept\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", "--overwrite" })).rc);
+    try std.testing.expect(!try stateHolds(h, "LNKSTATE-v2-c3d4"));
+    try std.testing.expect(try stateHolds(h, "kept\n"));
+}
+
+test "state: a link mox planted from a secret keeps no target when it goes: composed to nothing, its source gone, swept from an exact directory, removed or purged" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    const value = "LNKGONE-5e6f";
+    const How = enum { gated, stale, exact, remove, purge };
+    for ([_]How{ .gated, .stale, .exact, .remove, .purge }) |how| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const s = try secretLink(a, io, &tmp, value, "sub/lnk");
+        const h = s.h;
+        const live = try h.liveOf("sub/lnk");
+        const note = "  the snapshot {s} target for ~/sub/lnk: its target held a secret mox resolved, so rollback cannot restore it\n";
+        const r = switch (how) {
+            .gated => blk: {
+                try writeRepo(io, &tmp, "repo/src/sub/lnk", try std.fmt.allocPrint(a, "# mox: when os=linux\n/nonexistent/{s}/x\n", .{s.ref}));
+                const dry = try h.run(&.{ "mox", "apply", "--dry-run" });
+                try std.testing.expect(contains(dry.out, try tilde(a, try std.fmt.allocPrint(a, note, .{"would not keep a"}))));
+                break :blk try h.run(&.{ "mox", "apply" });
+            },
+            .stale => blk: {
+                try Io.Dir.cwd().deleteFile(io, try h.srcOf("sub/lnk"));
+                try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "");
+                const dry = try h.run(&.{ "mox", "apply", "--dry-run" });
+                try std.testing.expect(contains(dry.out, try tilde(a, try std.fmt.allocPrint(a, note, .{"would not keep a"}))));
+                break :blk try h.run(&.{ "mox", "apply" });
+            },
+            .exact => blk: {
+                // The link stays when mox stops managing it, and the exact
+                // directory it is in then sweeps it.
+                try writeRepo(io, &tmp, "repo/src/sub/.mox-exact", "");
+                try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "remove", live })).rc);
+                try std.testing.expect(!try stateHolds(h, value));
+                break :blk try h.run(&.{ "mox", "apply", "--overwrite" });
+            },
+            .remove => try h.run(&.{ "mox", "remove", live }),
+            .purge => try h.run(&.{ "mox", "remove", "--purge", live }),
+        };
+        try std.testing.expectEqual(@as(u8, 0), r.rc);
+        try std.testing.expect(!try stateHolds(h, value));
+        try std.testing.expect(!contains(r.out, value));
+        if (how != .remove) {
+            try std.testing.expect(contains(r.out, try tilde(a, try std.fmt.allocPrint(a, note, .{"keeps no"}))));
+            try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, live, .{ .follow_symlinks = false }));
+        }
+    }
+}
+
+test "state: a generated leaf that replaces a link mox planted from a secret keeps no target of it" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try withSecretFile(a, io, &tmp, "LNKLEAF-7a8b");
+    const h = s.h;
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\".config/id-a.inc\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/.config/id-a.inc", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+
+    try Io.Dir.cwd().deleteFile(io, try h.srcOf(".config/id-a.inc"));
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "");
+    try writeRepo(io, &tmp, "repo/src/.config/gen.inc", "# mox: for id in \"data/ids.toml\" into \"id-<id.slug>.inc\"\nk=<id.slug>\n# mox: end\n");
+    try writeRepo(io, &tmp, "repo/data/ids.toml", "[[ids]]\nslug = \"a\"\n");
+    const r = try h.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    try std.testing.expect(contains(r.out, try tilde(a, "  the snapshot keeps no target for ~/.config/id-a.inc: its target held a secret mox resolved, so rollback cannot restore it\n")));
+    try std.testing.expectEqualStrings("k=a\n", try read(io, a, try h.liveOf(".config/id-a.inc")));
+    try std.testing.expect(!try stateHolds(h, "LNKLEAF-7a8b"));
+}
+
+test "state: rollback keeps no target of a link mox planted from a secret that it replaces, and refuses one whose target was not kept" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try withSecretFile(a, io, &tmp, "LNKBACK-9c0d");
+    const h = s.h;
+    const live = try h.liveOf("lnk");
+    try Io.Dir.cwd().symLink(io, "/nonexistent/user-made", live, .{});
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", "--overwrite" })).rc);
+
+    // The user's link comes back; the one mox planted from the secret is
+    // kept with no target.
+    const back = try h.run(&.{ "mox", "rollback" });
+    try std.testing.expectEqual(@as(u8, 0), back.rc);
+    try std.testing.expect(contains(back.out, try tilde(a, link_not_kept)));
+    try std.testing.expectEqualStrings("/nonexistent/user-made", try linkTargetOf(io, a, live));
+    try std.testing.expect(!try stateHolds(h, "LNKBACK-9c0d"));
+
+    // A re-point keeps no target of the link it replaces, and rollback
+    // refuses to put that one back.
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", "--overwrite" })).rc);
+    try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/y\n", .{s.ref}));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    const refused = try h.run(&.{ "mox", "rollback" });
+    try std.testing.expectEqual(@as(u8, 1), refused.rc);
+    try std.testing.expect(contains(refused.err, try tilde(a, "  ERROR   ~/lnk (not restored: its target held a secret mox resolved, so the snapshot kept no target; re-apply its source, or recreate the link by hand)\n")));
+    try std.testing.expect(!contains(refused.err, "LNKBACK-9c0d"));
+    try std.testing.expect(!contains(refused.out, "LNKBACK-9c0d"));
+    try std.testing.expect(std.mem.endsWith(u8, try linkTargetOf(io, a, live), "/y"));
+
+    const ids = try testutil.snapshotIds(h);
+    const listed = try h.run(&.{ "mox", "snapshot", ids[ids.len - 1] });
+    try std.testing.expectEqualStrings("lnk link (not kept: its target held a secret mox resolved)\n", listed.out);
+    const user = try h.run(&.{ "mox", "snapshot", ids[0] });
+    try std.testing.expectEqualStrings("lnk link -> /nonexistent/user-made\n", user.out);
+
+    // A link already there is not restored again.
+    try Io.Dir.cwd().deleteFile(io, live);
+    try Io.Dir.cwd().symLink(io, "/nonexistent/user-made", live, .{});
+    const there = try h.run(&.{ "mox", "rollback", ids[0] });
+    try std.testing.expectEqual(@as(u8, 0), there.rc);
+    try std.testing.expect(contains(there.out, "Restored 0 file(s)"));
+}
+
+var journalled_state: []const u8 = "";
+var journal_held: ?bool = null;
+var journal_names: std.ArrayList([]const u8) = .empty;
+
+test "state: a run interrupted after journaling a link planted from a secret has journalled no target of it, in a journal this version names" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try withSecretFile(a, io, &tmp, "LNKJOURNAL-1e2f");
+    const h = s.h;
+    try writeRepo(io, &tmp, "repo/src/.zshrc", "z\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+    try Io.Dir.cwd().symLink(io, "/nonexistent/user-old", try h.liveOf("lnk"), .{});
+
+    journalled_state = h.state;
+    journal_held = null;
+    journal_names = .empty;
+    mox.state.recovery.before_commit_point = struct {
+        fn look(io_: Io) void {
+            mox.state.recovery.before_commit_point = null;
+            const pending = std.fs.path.join(std.testing.allocator, &.{ journalled_state, "v2", "pending" }) catch unreachable;
+            defer std.testing.allocator.free(pending);
+            var dir = Io.Dir.cwd().openDir(io_, pending, .{ .iterate = true }) catch unreachable;
+            defer dir.close(io_);
+            var it = dir.iterate();
+            var held = false;
+            while (it.next(io_) catch unreachable) |e| {
+                journal_names.append(std.testing.allocator, std.testing.allocator.dupe(u8, e.name) catch unreachable) catch unreachable;
+                const bytes = dir.readFileAlloc(io_, e.name, std.testing.allocator, .limited(1 << 20)) catch unreachable;
+                defer std.testing.allocator.free(bytes);
+                if (std.mem.indexOf(u8, bytes, "LNKJOURNAL-1e2f") != null) held = true;
+            }
+            journal_held = held;
+        }
+    }.look;
+    defer mox.state.recovery.before_commit_point = null;
+    defer {
+        for (journal_names.items) |n| std.testing.allocator.free(n);
+        journal_names.deinit(std.testing.allocator);
+    }
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", "--overwrite" })).rc);
+    try std.testing.expectEqual(@as(?bool, false), journal_held);
+    try std.testing.expectEqual(@as(usize, 1), journal_names.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, journal_names.items[0], ".v3.jsonl"));
+    try std.testing.expect(!try stateHolds(h, "LNKJOURNAL-1e2f"));
+}
+
+test "state: what an earlier mox kept of a link is read without its target: no generation after holds it, none prints, and its copy still restores" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try setup(a, io, &tmp);
+    const live = try h.liveOf("lnk");
+    const old = "/nonexistent/EARLIER-SECRET-3a4b/x";
+    const old2 = "/nonexistent/EARLIER-SECRET-3a4b/y";
+    // `lnk` is noted as the link mox planted, `lnk2` is not.
+    const displaced = try std.fmt.allocPrint(a, "\"lnk\":{{\"type\":\"link\",\"target\":\"{s}\",\"planted\":{{\"live\":\"{s}\",\"target\":\"{s}\",\"part\":\"{{part}}\"}}}},\"lnk2\":{{\"type\":\"link\",\"target\":\"{s}\"}}", .{
+        try mox.apply.applied.pctEncode(a, old),
+        try mox.apply.applied.pctEncode(a, live),
+        try mox.apply.applied.pctEncode(a, old),
+        try mox.apply.applied.pctEncode(a, old2),
+    });
+    try testutil.earlierState(h, "20260101T000000Z", try testutil.earlierLink(h, live, "lnk", old, false), displaced);
+    const legacy = "lnk link (kept by an earlier mox; generation 20260101T000000Z keeps it under key lnk)\nlnk2 link (kept by an earlier mox; generation 20260101T000000Z keeps it under key lnk2)\n";
+
+    const listed = try h.run(&.{ "mox", "snapshot", "20260101T000000Z" });
+    try std.testing.expectEqual(@as(u8, 0), listed.rc);
+    try std.testing.expectEqualStrings(legacy, listed.out);
+
+    try writeRepo(io, &tmp, "repo/src/.zshrc", "z\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", try h.liveOf(".zshrc") })).rc);
+    const gen = try read(io, a, try statePath(h, &.{ "v2", "gen", try std.fmt.allocPrint(a, "{s}.json", .{try currentId(h)}) }));
+    try std.testing.expect(!contains(gen, "EARLIER-SECRET"));
+
+    // Its copies still restore, and no target prints.
+    const rb = try h.run(&.{ "mox", "rollback", "20260101T000000Z" });
+    try std.testing.expectEqual(@as(u8, 0), rb.rc);
+    try std.testing.expect(!contains(rb.out, "EARLIER-SECRET"));
+    try std.testing.expect(!contains(rb.err, "EARLIER-SECRET"));
+    try std.testing.expectEqualStrings(old, try linkTargetOf(io, a, live));
+    try std.testing.expectEqualStrings(old2, try linkTargetOf(io, a, try h.liveOf("lnk2")));
+    const gen_rb = try read(io, a, try statePath(h, &.{ "v2", "gen", try std.fmt.allocPrint(a, "{s}.json", .{try currentId(h)}) }));
+    try std.testing.expect(!contains(gen_rb, "EARLIER-SECRET"));
+    const d = try testutil.dumpOf(h);
+    const l = d.path(live).?.link.?;
+    try std.testing.expect(l.mark == .unmarked and l.rolled_back);
+    const store = try mox.state.Store.init(a, h.state);
+    const cur = (try mox.state.recovery.readGeneration(a, io, store, try currentId(h), null)).?;
+    try std.testing.expectEqualStrings("lnk", cur.paths.get(live).?.source_key.?);
+    const p2 = d.path(try h.liveOf("lnk2")).?;
+    try std.testing.expect(p2.link == null);
+    try std.testing.expect(!p2.link_residue.?.secret);
+
+    // The one recorded as put back shows as a redacted line where a file
+    // now belongs.
+    try writeRepo(io, &tmp, "repo/src/lnk", "now a file\n");
+    const back = try h.run(&.{ "mox", "diff" });
+    try std.testing.expect(!contains(back.out, "EARLIER-SECRET"));
+    try std.testing.expect(contains(back.out, "-" ++ redacted_line ++ "\n+now a file\n"));
+    try Io.Dir.cwd().deleteFile(io, try h.srcOf("lnk"));
+
+    // The one restored with no note that mox planted it is not added.
+    const add = try h.runIn(h.home, &.{ "mox", "add", "lnk2" });
+    try std.testing.expectEqual(@as(u8, 1), add.rc);
+    try std.testing.expect(contains(add.err, try tilde(a, "mox add: ~/lnk2: an earlier mox kept a link here without saying whether a secret built it, so adding it could put the value in the repo. Write its source with the secret's reference, or pass --cleartext-secrets to add it as it is\n")));
+    try std.testing.expect(!exists(io, try h.srcOf("lnk2")));
+
+    // Uninstall strips the records and keeps the earlier copies as they were.
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "uninstall" })).rc);
+    const after = try h.run(&.{ "mox", "snapshot", "20260101T000000Z" });
+    try std.testing.expectEqualStrings(legacy, after.out);
+}
+
+test "snapshot: a link judged by its link record and what its release left alone: no target kept where mox planted it from a secret or an earlier mox recorded it, kept where the user made it" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    const Case = enum { unmarked, repointed, user_link, user_file, member };
+    for ([_]Case{ .unmarked, .repointed, .user_link, .user_file, .member }) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const s = try withSecretFile(a, io, &tmp, "LNKSNAP-8e9f");
+        const h = s.h;
+        const live = try h.liveOf("lnk");
+        const want: []const u8 = switch (case) {
+            .unmarked => blk: {
+                // An earlier mox recorded the link that stands there.
+                try testutil.earlierState(h, "20260101T000000Z", try testutil.earlierLink(h, live, "lnk", "/nonexistent/earlier", false), "");
+                try Io.Dir.cwd().symLink(io, "/nonexistent/earlier", live, .{});
+                try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+                try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/now\n");
+                const note = "the snapshot {s} a target for ~/lnk: an earlier mox recorded it without saying whether a secret built it, so rollback cannot restore it\n";
+                const dry = try h.run(&.{ "mox", "apply", "--dry-run" });
+                try std.testing.expect(contains(dry.out, try tilde(a, try std.fmt.allocPrint(a, note, .{"would not keep"}))));
+                const r = try h.run(&.{ "mox", "apply" });
+                try std.testing.expectEqual(@as(u8, 0), r.rc);
+                try std.testing.expect(contains(r.out, try tilde(a, "  the snapshot keeps no target for ~/lnk: an earlier mox recorded it without saying whether a secret built it, so rollback cannot restore it\n")));
+                break :blk "lnk link (not kept: an earlier mox recorded it without saying whether a secret built it)\n";
+            },
+            .repointed => blk: {
+                // The user re-pointed a link mox planted from a secret.
+                try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+                try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+                try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+                try Io.Dir.cwd().deleteFile(io, live);
+                try Io.Dir.cwd().symLink(io, "/nonexistent/user-made", live, .{});
+                try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", "--overwrite" })).rc);
+                break :blk "lnk link (not kept: its target held a secret mox resolved)\n";
+            },
+            .user_link => blk: {
+                // The user made a link where mox wrote a secret into a file.
+                try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "a\ntok={s}\n", .{s.ref}));
+                try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+                try Io.Dir.cwd().deleteFile(io, live);
+                try Io.Dir.cwd().symLink(io, "/nonexistent/user-made", live, .{});
+                try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+                try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/now\n");
+                try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", "--overwrite" })).rc);
+                break :blk "lnk link -> /nonexistent/user-made\n";
+            },
+            .user_file => blk: {
+                // The user made a file where mox planted a link from a secret.
+                try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+                try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+                try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+                try Io.Dir.cwd().deleteFile(io, live);
+                try Io.Dir.cwd().writeFile(io, .{ .sub_path = live, .data = "mine\n" });
+                try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "");
+                try writeRepo(io, &tmp, "repo/src/lnk", "now a file\n");
+                try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", "--overwrite" })).rc);
+                const ids = try testutil.snapshotIds(h);
+                try std.testing.expect(try testutil.snapshotHolds(h, ids[ids.len - 1], "lnk", "mine\n"));
+                break :blk "";
+            },
+            .member => blk: {
+                // A directory replaced whole holds a link mox planted from a
+                // secret.
+                try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"d/lnk\"]\nsymlink = true\n");
+                try writeRepo(io, &tmp, "repo/src/d/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+                try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+                try Io.Dir.cwd().deleteFile(io, try h.srcOf("d/lnk"));
+                try Io.Dir.cwd().deleteDir(io, try h.srcOf("d"));
+                try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"d\"]\nsymlink = true\n");
+                try writeRepo(io, &tmp, "repo/src/d", "/nonexistent/dir-link\n");
+                const r = try h.run(&.{ "mox", "apply", "--overwrite" });
+                try std.testing.expectEqual(@as(u8, 0), r.rc);
+                try std.testing.expect(contains(r.out, try tilde(a, "  the snapshot keeps no target for ~/d/lnk: its target held a secret mox resolved, so rollback cannot restore it\n")));
+                break :blk "d dir\n  d/lnk link (not kept: its target held a secret mox resolved)\n";
+            },
+        };
+        try std.testing.expect(!try stateHolds(h, "LNKSNAP-8e9f"));
+        if (want.len == 0) continue;
+        const ids = try testutil.snapshotIds(h);
+        const listed = try h.run(&.{ "mox", "snapshot", ids[ids.len - 1] });
+        try std.testing.expectEqualStrings(want, listed.out);
+    }
+}
+
+test "records: a link record keeps its target when plain and its hash alone when a secret or an earlier mox built it, is compared by hash, and is re-marked by a composition it matches" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try withSecretFile(a, io, &tmp, "LNKREC-6a7b");
+    const h = s.h;
+    // Earlier records: one the composition matches, drifted; one put back
+    // by rollback, drifted; one the composition does not match.
+    var paths: std.ArrayList(u8) = .empty;
+    for ([_]struct { []const u8, bool }{ .{ "drifted", false }, .{ "rolled", true }, .{ "other", false } }, 0..) |e, i| {
+        if (i > 0) try paths.append(a, ',');
+        try paths.appendSlice(a, try testutil.earlierLink(h, try h.liveOf(e[0]), e[0], "/nonexistent/earlier", e[1]));
+        try Io.Dir.cwd().symLink(io, "/nonexistent/user-made", try h.liveOf(e[0]), .{});
+    }
+    try testutil.earlierState(h, "20260101T000000Z", paths.items, "");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"plain\"]\nsymlink = true\n[\"secret\"]\nsymlink = true\n[\"drifted\"]\nsymlink = true\n[\"rolled\"]\nsymlink = true\n[\"other\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/plain", "/nonexistent/plain\n");
+    try writeRepo(io, &tmp, "repo/src/secret", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+    try writeRepo(io, &tmp, "repo/src/drifted", "/nonexistent/earlier\n");
+    try writeRepo(io, &tmp, "repo/src/rolled", "/nonexistent/earlier\n");
+    try writeRepo(io, &tmp, "repo/src/other", "/nonexistent/now\n");
+    try std.testing.expectEqual(@as(u8, 1), (try h.run(&.{ "mox", "apply" })).rc);
+
+    const d = try testutil.dumpOf(h);
+    const Want = struct { []const u8, mox.apply.applied.LinkMark, bool, []const u8 };
+    for ([_]Want{
+        .{ "plain", .plain, false, "/nonexistent/plain" },
+        .{ "secret", .secret, false, "/nonexistent/LNKREC-6a7b/x" },
+        .{ "drifted", .plain, false, "/nonexistent/earlier" },
+        .{ "rolled", .plain, true, "/nonexistent/earlier" },
+        .{ "other", .unmarked, false, "/nonexistent/earlier" },
+    }) |w| {
+        const l = d.path(try h.liveOf(w[0])).?.link.?;
+        try std.testing.expectEqual(w[1], l.mark);
+        try std.testing.expectEqual(w[2], l.rolled_back);
+        try std.testing.expectEqualSlices(u8, &mox.apply.applied.linkHash(w[3]), &l.sha256);
+    }
+    try std.testing.expect(!try stateHolds(h, "LNKREC-6a7b"));
+
+    // Unchanged, and a re-point mox may make, by hash.
+    const again = try h.run(&.{ "mox", "apply", try h.liveOf("plain"), try h.liveOf("secret") });
+    try std.testing.expectEqual(@as(u8, 0), again.rc);
+    try std.testing.expect(contains(again.out, try tilde(a, "  unchanged ~/plain -> /nonexistent/plain\n")));
+    try writeRepo(io, &tmp, "repo/src/plain", "/nonexistent/plain-2\n");
+    try writeRepo(io, &tmp, "repo/src/secret", try std.fmt.allocPrint(a, "/nonexistent/{s}/y\n", .{s.ref}));
+    const moved = try h.run(&.{ "mox", "apply", try h.liveOf("plain"), try h.liveOf("secret") });
+    try std.testing.expectEqual(@as(u8, 0), moved.rc);
+    try std.testing.expect(contains(moved.out, try tilde(a, "  symlinked ~/plain -> /nonexistent/plain-2\n")));
+    try std.testing.expectEqualStrings("/nonexistent/LNKREC-6a7b/y", try linkTargetOf(io, a, try h.liveOf("secret")));
+    // A re-point the user made is drift.
+    try Io.Dir.cwd().deleteFile(io, try h.liveOf("secret"));
+    try Io.Dir.cwd().symLink(io, "/nonexistent/LNKREC-6a7b/z", try h.liveOf("secret"), .{});
+    try std.testing.expectEqual(@as(u8, 1), (try h.run(&.{ "mox", "apply", try h.liveOf("secret") })).rc);
+}
+
+test "rollback: a link whose snapshot kept its target is put back and recorded plain where mox planted it" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try setup(a, io, &tmp);
+    const live = try h.liveOf("lnk");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/first\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/second\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    const ids = try testutil.snapshotIds(h);
+    try std.testing.expectEqualStrings("lnk link -> /nonexistent/first\n", (try h.run(&.{ "mox", "snapshot", ids[ids.len - 1] })).out);
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "rollback" })).rc);
+    try std.testing.expectEqualStrings("/nonexistent/first", try linkTargetOf(io, a, live));
+    const l = (try testutil.dumpOf(h)).path(live).?.link.?;
+    try std.testing.expect(l.mark == .plain and l.rolled_back);
+    try std.testing.expectEqualSlices(u8, &mox.apply.applied.linkHash("/nonexistent/first"), &l.sha256);
+}
+
+test "apply: a link mox planted from a secret, left behind a directory that became a symlink, is released, so add refuses it" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try secretLink(a, io, &tmp, "LNKPARENT-8c9d", "sub/lnk");
+    const h = s.h;
+    const real = try std.fs.path.join(a, &.{ h.root, "real-sub" });
+    try Io.Dir.rename(Io.Dir.cwd(), try h.liveOf("sub"), Io.Dir.cwd(), real, io);
+    try Io.Dir.cwd().symLink(io, real, try h.liveOf("sub"), .{});
+    try writeRepo(io, &tmp, "repo/src/sub/lnk", try std.fmt.allocPrint(a, "# mox: when os=linux\n/nonexistent/{s}/x\n", .{s.ref}));
+    const r = try h.run(&.{ "mox", "apply" });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    const p = (try testutil.dumpOf(h)).path(try h.liveOf("sub/lnk")).?;
+    try std.testing.expect(p.link == null);
+    try std.testing.expect(p.link_residue.?.secret);
+    try std.testing.expectEqualStrings("/nonexistent/LNKPARENT-8c9d/x", try linkTargetOf(io, a, try std.fs.path.join(a, &.{ real, "lnk" })));
+}
+
+test "residue rule: a partially owned file patched through a link mox planted from a secret keeps that link from being kept or added" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    const value = "LNKOWN-1a2b";
+    for ([_]bool{ false, true }) |readd| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const s = try withSecretFile(a, io, &tmp, value);
+        const h = s.h;
+        const behind = try std.fs.path.join(a, &.{ h.root, "real", value, "cfg.toml" });
+        try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(behind).?);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = behind, .data = "[a]\nx = 0\n" });
+        try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"cfg.toml\"]\nsymlink = true\n");
+        try writeRepo(io, &tmp, "repo/src/cfg.toml", try std.fmt.allocPrint(a, "{s}/real/{s}/cfg.toml\n", .{ h.root, s.ref }));
+        try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+        try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "remove", try h.liveOf("cfg.toml") })).rc);
+
+        // The source comes back owning part of the file behind the link.
+        try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "");
+        try writeRepo(io, &tmp, "repo/src/cfg.toml", "# mox: own a\n[a]\nx = 1\n");
+        try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", "--overwrite" })).rc);
+        try std.testing.expectEqualStrings("[a]\nx = 1\n", try read(io, a, behind));
+        try std.testing.expectEqualStrings(behind, try linkTargetOf(io, a, try h.liveOf("cfg.toml")));
+
+        if (readd) {
+            try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "remove", try h.liveOf("cfg.toml") })).rc);
+            const r = try h.run(&.{ "mox", "add", try h.liveOf("cfg.toml") });
+            try std.testing.expectEqual(@as(u8, 1), r.rc);
+            try std.testing.expect(contains(r.err, try tilde(a, "mox add: ~/cfg.toml: mox planted a link here from a secret, so adding it could put the value in the repo.")));
+            try std.testing.expect(!exists(io, try h.srcOf("cfg.toml")));
+        } else {
+            try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"cfg.toml\"]\nsymlink = true\n");
+            try writeRepo(io, &tmp, "repo/src/cfg.toml", "/nonexistent/plain-other\n");
+            const r = try h.run(&.{ "mox", "apply", "--overwrite" });
+            try std.testing.expectEqual(@as(u8, 0), r.rc);
+            try std.testing.expect(contains(r.out, try tilde(a, "  the snapshot keeps no target for ~/cfg.toml: its target held a secret mox resolved, so rollback cannot restore it\n")));
+        }
+        try std.testing.expect(!try stateHolds(h, value));
+    }
+}
+
+test "residue rule: a case-only rename of the source of a link mox planted from a secret leaves its residue at the new spelling" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try withSecretFile(a, io, &tmp, "LNKCASE-3c4d");
+    const h = s.h;
+    if (!try testutil.foldsCase(h, h.home)) return error.SkipZigTest;
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"Lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/Lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+
+    // Renamed by case alone, now naming a plain target.
+    try Io.Dir.cwd().deleteFile(io, try h.srcOf("Lnk"));
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/plain\n");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try std.testing.expectEqual(@as(u8, 1), (try h.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expect((try testutil.dumpOf(h)).path(try h.liveOf("lnk")).?.link_residue.?.secret);
+
+    const r = try h.run(&.{ "mox", "apply", "--overwrite" });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    try std.testing.expect(contains(r.out, try tilde(a, "  the snapshot keeps no target for ~/lnk: its target held a secret mox resolved, so rollback cannot restore it\n")));
+    try std.testing.expect(!try stateHolds(h, "LNKCASE-3c4d"));
+}
+
+test "add: a path spelled in another case on a case-insensitive volume is judged by the records and residue of the path it names, link and file alike" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try withSecretFile(a, io, &tmp, "LNKSPELL-5e6f");
+    const h = s.h;
+    if (!try testutil.foldsCase(h, h.home)) return error.SkipZigTest;
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+    try writeRepo(io, &tmp, "repo/src/.cfg", try std.fmt.allocPrint(a, "a\ntok={s}\nz\n", .{s.ref}));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expectEqual(@as(u8, 0), (try h.runIn(h.home, &.{ "mox", "remove", "lnk" })).rc);
+    try std.testing.expectEqual(@as(u8, 0), (try h.runIn(h.home, &.{ "mox", "remove", ".cfg" })).rc);
+
+    const link = try h.runIn(h.home, &.{ "mox", "add", "LNK" });
+    try std.testing.expectEqual(@as(u8, 1), link.rc);
+    try std.testing.expect(contains(link.err, try tilde(a, "mox add: ~/LNK: a link mox planted from a secret at ~/lnk, which names this path, held a secret mox resolved, so adding it")));
+    const file = try h.runIn(h.home, &.{ "mox", "add", ".CFG" });
+    try std.testing.expectEqual(@as(u8, 1), file.rc);
+    try std.testing.expect(contains(file.err, try tilde(a, "mox add: ~/.CFG: mox wrote a secret into this file")));
+    try std.testing.expect(!contains(link.err, "LNKSPELL") and !contains(file.err, "LNKSPELL"));
+}
+
+test "upgrade: a link an earlier mox released is seeded an unmarked residue once, so add refuses it and a later snapshot keeps no target" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try setup(a, io, &tmp);
+    const live = try h.liveOf("lnk");
+    const old = "/nonexistent/EARLIER-REL-7e8f/x";
+    // An earlier mox planted the link, then released it, keeping nothing.
+    try testutil.earlierGeneration(h, "20260101T000000Z", null, try testutil.earlierLink(h, live, "lnk", old, false), "");
+    try testutil.earlierGeneration(h, "20260101T000001Z", "20260101T000000Z", "", "");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try statePath(h, &.{ "v2", "current" }), .data = "20260101T000001Z 20260101T000000Z\n" });
+    try Io.Dir.cwd().symLink(io, old, live, .{});
+    const why = try tilde(a, "mox add: ~/lnk: an earlier mox kept a link here without saying whether a secret built it, so adding it could put the value in the repo.");
+
+    const first = try h.runIn(h.home, &.{ "mox", "add", "lnk" });
+    try std.testing.expectEqual(@as(u8, 1), first.rc);
+    try std.testing.expect(contains(first.err, why));
+
+    // The first generation this version writes keeps it.
+    try writeRepo(io, &tmp, "repo/src/.zshrc", "z\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", try h.liveOf(".zshrc") })).rc);
+    try std.testing.expect((try testutil.dumpOf(h)).path(live).?.link_residue != null);
+    const later = try h.runIn(h.home, &.{ "mox", "add", "lnk" });
+    try std.testing.expectEqual(@as(u8, 1), later.rc);
+    try std.testing.expect(contains(later.err, why));
+
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/plain\n");
+    const r = try h.run(&.{ "mox", "apply", "--overwrite" });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    try std.testing.expect(contains(r.out, try tilde(a, "  the snapshot keeps no target for ~/lnk: an earlier mox kept a link here without saying whether a secret built it, so rollback cannot restore it\n")));
+    const gen = try read(io, a, try statePath(h, &.{ "v2", "gen", try std.fmt.allocPrint(a, "{s}.json", .{try currentId(h)}) }));
+    try std.testing.expect(!contains(gen, "EARLIER-REL"));
+}
+
+var planting_state: []const u8 = "";
+var planting_journal: ?[]const u8 = null;
+
+test "apply: a link planted from a secret is journalled not vouched for before it stands, and its record clears that" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try withSecretFile(a, io, &tmp, "LNKPLANT-9a0b");
+    const h = s.h;
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+    planting_state = h.state;
+    planting_journal = null;
+    mox.state.recovery.before_commit_point = struct {
+        fn look(io_: Io) void {
+            mox.state.recovery.before_commit_point = null;
+            const pending = std.fs.path.join(std.testing.allocator, &.{ planting_state, "v2", "pending" }) catch unreachable;
+            defer std.testing.allocator.free(pending);
+            var dir = Io.Dir.cwd().openDir(io_, pending, .{ .iterate = true }) catch unreachable;
+            defer dir.close(io_);
+            var it = dir.iterate();
+            const e = (it.next(io_) catch unreachable).?;
+            planting_journal = dir.readFileAlloc(io_, e.name, std.testing.allocator, .limited(1 << 20)) catch unreachable;
+        }
+    }.look;
+    defer mox.state.recovery.before_commit_point = null;
+    defer if (planting_journal) |j| std.testing.allocator.free(j);
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    const j = planting_journal.?;
+    const key = try mox.state.generation.encodeKey(a, try h.liveOf("lnk"));
+    const noted = std.mem.indexOf(u8, j, try std.fmt.allocPrint(a, "\"key\":\"{s}\",\"set\":\"link_residue\"", .{key})).?;
+    const recorded = std.mem.indexOf(u8, j, try std.fmt.allocPrint(a, "\"key\":\"{s}\",\"set\":\"paths\"", .{key})).?;
+    const cleared = std.mem.indexOf(u8, j, try std.fmt.allocPrint(a, "\"delete\":\"link_residue\",\"key\":\"{s}\"", .{key})).?;
+    try std.testing.expect(noted < recorded and noted < cleared);
+    try std.testing.expect((try testutil.dumpOf(h)).path(try h.liveOf("lnk")).?.link_residue == null);
+}
+
+test "dry run: a link the snapshot would keep no target of is named at every place a run would keep one" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    const How = enum { member, exact_link, exact_dir, leaf, planted };
+    for ([_]How{ .member, .exact_link, .exact_dir, .leaf, .planted }) |how| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const s = try withSecretFile(a, io, &tmp, "LNKDRY-c1d2");
+        const h = s.h;
+        const name: []const u8 = switch (how) {
+            .member => "d/lnk",
+            .exact_link => "x/lnk",
+            .exact_dir => "x/in/lnk",
+            .leaf => ".config/id-a.inc",
+            .planted => "lnk",
+        };
+        const plant = struct {
+            fn f(a_: std.mem.Allocator, io_: Io, tmp_: *std.testing.TmpDir, h_: Harness, ref: []const u8, n: []const u8) !void {
+                try writeRepo(io_, tmp_, "repo/.mox/attributes.toml", try std.fmt.allocPrint(a_, "[\"{s}\"]\nsymlink = true\n", .{n}));
+                try writeRepo(io_, tmp_, try std.fmt.allocPrint(a_, "repo/src/{s}", .{n}), try std.fmt.allocPrint(a_, "/nonexistent/{s}/x\n", .{ref}));
+                try std.testing.expectEqual(@as(u8, 0), (try h_.run(&.{ "mox", "apply" })).rc);
+            }
+        }.f;
+        var argv: []const []const u8 = &.{ "mox", "apply", "--overwrite", "--dry-run" };
+        switch (how) {
+            .member => {
+                try plant(a, io, &tmp, h, s.ref, name);
+                try Io.Dir.cwd().deleteFile(io, try h.srcOf("d/lnk"));
+                try Io.Dir.cwd().deleteDir(io, try h.srcOf("d"));
+                try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"d\"]\nsymlink = true\n");
+                try writeRepo(io, &tmp, "repo/src/d", "/nonexistent/dir-link\n");
+            },
+            .exact_link, .exact_dir => {
+                try writeRepo(io, &tmp, "repo/src/x/keep", "k\n");
+                try writeRepo(io, &tmp, "repo/src/x/.mox-exact", "");
+                try plant(a, io, &tmp, h, s.ref, name);
+                try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "remove", try h.liveOf(name) })).rc);
+            },
+            .leaf => {
+                // A generated leaf a link now stands at, where a link mox
+                // planted from a secret was released.
+                try writeRepo(io, &tmp, "repo/src/.config/gen.inc", "# mox: for id in \"data/ids.toml\" into \"id-<id.slug>.inc\"\nk=<id.slug>\n# mox: end\n");
+                try writeRepo(io, &tmp, "repo/data/ids.toml", "[[ids]]\nslug = \"a\"\n");
+                try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+                const leaf = try h.liveOf(name);
+                try Io.Dir.cwd().deleteFile(io, leaf);
+                try Io.Dir.cwd().symLink(io, "/nonexistent/LNKDRY-c1d2/x", leaf, .{});
+                try testutil.editCurrent(h, struct {
+                    fn f(arena_: std.mem.Allocator, g: *mox.state.generation.Generation, l: []const u8) !void {
+                        try g.link_residue.put(arena_, l, .{ .sha256 = mox.apply.applied.linkHash("/nonexistent/LNKDRY-c1d2/x"), .secret = true });
+                    }
+                }.f, leaf);
+                try writeRepo(io, &tmp, "repo/data/ids.toml", "[[ids]]\nslug = \"b\"\n");
+            },
+            .planted => {
+                try plant(a, io, &tmp, h, s.ref, name);
+                try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "");
+                try writeRepo(io, &tmp, "repo/src/lnk", "now a file\n");
+                argv = &.{ "mox", "apply", "--dry-run" };
+            },
+        }
+        const dry = try h.run(argv);
+        try std.testing.expect(contains(dry.out, try tilde(a, try std.fmt.allocPrint(a, "  the snapshot would not keep a target for ~/{s}: its target held a secret mox resolved, so rollback cannot restore it\n", .{name}))));
+        try std.testing.expect(!contains(dry.out, "LNKDRY"));
+    }
+}
+
+test "apply --overwrite: a drifted link whose record the composition matches is judged by the composition's mark, in the dry run and the snapshot alike" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    const Case = enum { unmarked, secret_now_literal, plain_now_secret };
+    for ([_]Case{ .unmarked, .secret_now_literal, .plain_now_secret }) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const s = try withSecretFile(a, io, &tmp, "LNKMARK-e3f4");
+        const h = s.h;
+        const live = try h.liveOf("lnk");
+        const spelled = "/nonexistent/LNKMARK-e3f4/x\n";
+        try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+        switch (case) {
+            .unmarked => {
+                try testutil.earlierState(h, "20260101T000000Z", try testutil.earlierLink(h, live, "lnk", "/nonexistent/earlier", false), "");
+                try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/earlier\n");
+            },
+            .secret_now_literal => {
+                try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+                try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+                try Io.Dir.cwd().deleteFile(io, live);
+                try writeRepo(io, &tmp, "repo/src/lnk", spelled);
+            },
+            .plain_now_secret => {
+                try writeRepo(io, &tmp, "repo/src/lnk", spelled);
+                try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+                try Io.Dir.cwd().deleteFile(io, live);
+                try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+            },
+        }
+        try Io.Dir.cwd().symLink(io, "/nonexistent/user-made", live, .{});
+        const kept = case != .plain_now_secret;
+        const dry = try h.run(&.{ "mox", "apply", "--overwrite", "--dry-run" });
+        try std.testing.expectEqual(!kept, contains(dry.out, "would not keep a target"));
+        try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", "--overwrite" })).rc);
+        const ids = try testutil.snapshotIds(h);
+        const listed = try h.run(&.{ "mox", "snapshot", ids[ids.len - 1] });
+        try std.testing.expectEqualStrings(if (kept) "lnk link -> /nonexistent/user-made\n" else "lnk link (not kept: its target held a secret mox resolved)\n", listed.out);
+    }
+}
+
+test "rollback: a link the snapshot kept no target of that already stands as it was is left alone" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try secretLink(a, io, &tmp, "LNKTHERE-5a6b", "lnk");
+    const h = s.h;
+    const live = try h.liveOf("lnk");
+    try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/y\n", .{s.ref}));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try Io.Dir.cwd().deleteFile(io, live);
+    try Io.Dir.cwd().symLink(io, "/nonexistent/LNKTHERE-5a6b/x", live, .{});
+    const r = try h.run(&.{ "mox", "rollback" });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    try std.testing.expect(contains(r.out, "Restored 0 file(s)"));
+    try std.testing.expect(!contains(r.err, "ERROR"));
+}
+
+test "snapshot: a link of a run recovery folds in memory only names the journal that keeps it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try setup(a, io, &tmp);
+    try writeRepo(io, &tmp, "repo/src/.zshrc", "z\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    const base = try read(io, a, try statePath(h, &.{ "v2", "current" }));
+    const part = (try mox.state.draft.partOf(a, io, h.repo, h.home)).hex;
+    const line = try std.fmt.allocPrint(a, "{{\"base\":\"{s}\",\"expects_private\":false,\"holder\":\"1 - boot\",\"part\":\"{s}\",\"parts_entry\":{{\"home\":\"/h\",\"repo\":\"/r\"}},\"run_kind\":\"apply\",\"undoes\":null}}\n", .{ try std.mem.replaceOwned(u8, a, base, "\n", "\\n"), &part });
+    const op = "{\"key\":\"lnk\",\"set\":\"displaced\",\"value\":{\"root\":null,\"target\":\"/nonexistent/FOLDED-7c8d\",\"type\":\"link\"}}\n";
+    const path = try statePath(h, &.{ "v2", "pending", "20990101T000000Z.jsonl" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try std.mem.concat(a, u8, &.{ line, op }) });
+
+    const r = try h.run(&.{ "mox", "snapshot", "20990101T000000Z" });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "lnk link (kept by an earlier mox; journal {s} keeps it under key lnk)\n", .{path}), r.out);
+}
+
+test "identity rule: a link mox planted from a secret and released is judged under every path that names it: a symlinked parent, its real spelling, a hard link" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try secretLink(a, io, &tmp, "LNKALIAS-7f80", "d/lnk");
+    const h = s.h;
+    try std.testing.expectEqual(@as(u8, 0), (try h.runIn(h.home, &.{ "mox", "remove", "d/lnk" })).rc);
+    // `~/d` becomes a link to the directory that now holds the link, and a
+    // hard link names the link too.
+    try Io.Dir.rename(Io.Dir.cwd(), try h.liveOf("d"), Io.Dir.cwd(), try h.liveOf("realdir"), io);
+    try Io.Dir.cwd().symLink(io, "realdir", try h.liveOf("d"), .{});
+    try Io.Dir.hardLink(Io.Dir.cwd(), try h.liveOf("realdir/lnk"), Io.Dir.cwd(), try h.liveOf("twin"), io, .{});
+
+    // Under another path, the refusal names the path whose residue gives
+    // it, never saying mox planted the link judged.
+    const alias = "a link mox planted from a secret at ~/d/lnk, which names this path, held a secret mox resolved";
+    for ([_][]const u8{ "d/lnk", "realdir/lnk", "twin" }) |name| {
+        const r = try h.runIn(h.home, &.{ "mox", "add", name });
+        try std.testing.expectEqual(@as(u8, 1), r.rc);
+        const why = if (std.mem.eql(u8, name, "d/lnk")) "mox planted a link here from a secret" else alias;
+        try std.testing.expect(contains(r.err, try tilde(a, try std.fmt.allocPrint(a, "mox add: ~/{s}: {s}, so adding it could put the value in the repo.", .{ name, why }))));
+        try std.testing.expect(!exists(io, try h.srcOf(name)));
+    }
+
+    // A snapshot taken under the real spelling keeps no target either, and
+    // says so the same way, then and in its listing.
+    try Io.Dir.cwd().deleteFile(io, try h.liveOf("twin"));
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"realdir/lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/realdir/lnk", "/nonexistent/plain\n");
+    const r = try h.run(&.{ "mox", "apply", "--overwrite" });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    try std.testing.expect(contains(r.out, try tilde(a, try std.fmt.allocPrint(a, "  the snapshot keeps no target for ~/realdir/lnk: {s}, so rollback cannot restore it\n", .{alias}))));
+    const listed = try h.run(&.{ "mox", "snapshot", try currentId(h) });
+    try std.testing.expect(contains(listed.out, try tilde(a, try std.fmt.allocPrint(a, "realdir/lnk link (not kept: {s})\n", .{alias}))));
+    try std.testing.expect(!try stateHolds(h, "LNKALIAS-7f80"));
+
+    // commit judges a re-pointed link the same way.
+    try Io.Dir.cwd().deleteFile(io, try h.liveOf("realdir/lnk"));
+    try Io.Dir.cwd().symLink(io, "/nonexistent/userpick", try h.liveOf("realdir/lnk"), .{});
+    const c = try h.run(&.{ "mox", "commit", "--dry-run" });
+    try std.testing.expectEqual(@as(u8, 1), c.rc);
+    try std.testing.expect(contains(c.out, try tilde(a, try std.fmt.allocPrint(a, "  manual: ~/realdir/lnk (symlink target changed, but {s}; keeping could put the value in the source -- edit the source directly)\n", .{alias}))));
+}
+
+test "identity rule: a refusal an earlier mox's record or note under another path gives names that path, in add and in commit" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    for ([_]bool{ true, false }) |recorded| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const h = try setup(a, io, &tmp);
+        // `~/d` is a link to `~/realdir`, where the link stands; an earlier
+        // mox recorded it, or released it under a tombstone, as `d/lnk`.
+        const old = "/nonexistent/K12-earlier";
+        try Io.Dir.cwd().createDirPath(io, try h.liveOf("realdir"));
+        try Io.Dir.cwd().symLink(io, "realdir", try h.liveOf("d"), .{});
+        try Io.Dir.cwd().symLink(io, old, try h.liveOf("realdir/lnk"), .{});
+        const alias_rec = try testutil.earlierLink(h, try h.liveOf("d/lnk"), "d/lnk", old, false);
+        try testutil.earlierState(h, "20260101T000000Z", if (recorded) alias_rec else "", "");
+        if (!recorded) try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"d/lnk\"]\nreleased = true\n");
+        const why = if (recorded)
+            "an earlier mox recorded a link at ~/d/lnk, which names this path, without saying whether a secret built it"
+        else
+            "an earlier mox kept a link at ~/d/lnk, which names this path, without saying whether a secret built it";
+
+        const r = try h.runIn(h.home, &.{ "mox", "add", "realdir/lnk" });
+        try std.testing.expectEqual(@as(u8, 1), r.rc);
+        try std.testing.expect(contains(r.err, try tilde(a, try std.fmt.allocPrint(a, "mox add: ~/realdir/lnk: {s}, so adding it could put the value in the repo.", .{why}))));
+
+        // `realdir/lnk` itself recorded as its source composes, re-pointed.
+        const own = try testutil.earlierLink(h, try h.liveOf("realdir/lnk"), "realdir/lnk", old, false);
+        try testutil.earlierState(h, "20260101T000000Z", if (recorded) try std.mem.concat(a, u8, &.{ alias_rec, ",", own }) else own, "");
+        try writeRepo(io, &tmp, "repo/.mox/attributes.toml", if (recorded) "[\"realdir/lnk\"]\nsymlink = true\n" else "[\"d/lnk\"]\nreleased = true\n\n[\"realdir/lnk\"]\nsymlink = true\n");
+        try writeRepo(io, &tmp, "repo/src/realdir/lnk", old ++ "\n");
+        try Io.Dir.cwd().deleteFile(io, try h.liveOf("realdir/lnk"));
+        try Io.Dir.cwd().symLink(io, "/nonexistent/K12-user", try h.liveOf("realdir/lnk"), .{});
+        const c = try h.run(&.{ "mox", "commit", "--dry-run" });
+        try std.testing.expectEqual(@as(u8, 1), c.rc);
+        try std.testing.expect(contains(c.out, try tilde(a, try std.fmt.allocPrint(a, "  manual: ~/realdir/lnk (symlink target changed, but {s} -- edit the source directly)\n", .{why}))));
+    }
+}
+
+test "identity rule: add --own through a link is judged by the records of the file the link points to" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try withSecretFile(a, io, &tmp, "OWNTHROUGH-91a2");
+    const h = s.h;
+    try writeRepo(io, &tmp, "repo/src/app.toml", try std.fmt.allocPrint(a, "[a]\ntok = \"{s}\"\n", .{s.ref}));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try Io.Dir.cwd().symLink(io, try h.liveOf("app.toml"), try h.liveOf("view.toml"), .{});
+
+    const r = try h.runIn(h.home, &.{ "mox", "add", "--own", "a", "view.toml" });
+    try std.testing.expectEqual(@as(u8, 1), r.rc);
+    try std.testing.expect(contains(r.err, try tilde(a, "mox add: ~/view.toml: mox wrote a secret into this file, so adding it would put the value in the repo")));
+    try std.testing.expect(!contains(r.err, "OWNTHROUGH"));
+    try std.testing.expect(!exists(io, try h.srcOf("view.toml")));
+}
+
+test "upgrade: a link an earlier mox released that only a tombstone names is seeded an unmarked residue, kept once a generation is written" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try setup(a, io, &tmp);
+    const live = try h.liveOf("lnk");
+    try testutil.earlierState(h, "20260101T000000Z", "", "");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nreleased = true\n");
+    try Io.Dir.cwd().symLink(io, "/nonexistent/EARLIER-TOMB-2b3c/x", live, .{});
+    const why = try tilde(a, "mox add: ~/lnk: an earlier mox kept a link here without saying whether a secret built it, so adding it could put the value in the repo.");
+
+    const first = try h.runIn(h.home, &.{ "mox", "add", "lnk" });
+    try std.testing.expectEqual(@as(u8, 1), first.rc);
+    try std.testing.expect(contains(first.err, why));
+
+    try writeRepo(io, &tmp, "repo/src/.zshrc", "z\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expect((try testutil.dumpOf(h)).path(live).?.link_residue != null);
+    const later = try h.runIn(h.home, &.{ "mox", "add", "lnk" });
+    try std.testing.expectEqual(@as(u8, 1), later.rc);
+    try std.testing.expect(contains(later.err, why));
+}
+
+var dropped_state: []const u8 = "";
+var dropped_journal: ?[]const u8 = null;
+
+/// The journal of the run committing next under `state`, read at its commit
+/// point, kept in `dropped_journal`.
+fn catchJournal(state_dir: []const u8) void {
+    dropped_state = state_dir;
+    dropped_journal = null;
+    mox.state.recovery.before_commit_point = struct {
+        fn look(io_: Io) void {
+            mox.state.recovery.before_commit_point = null;
+            const pending = std.fs.path.join(std.testing.allocator, &.{ dropped_state, "v2", "pending" }) catch unreachable;
+            defer std.testing.allocator.free(pending);
+            var dir = Io.Dir.cwd().openDir(io_, pending, .{ .iterate = true }) catch unreachable;
+            defer dir.close(io_);
+            var it = dir.iterate();
+            const e = (it.next(io_) catch unreachable).?;
+            dropped_journal = dir.readFileAlloc(io_, e.name, std.testing.allocator, .limited(1 << 20)) catch unreachable;
+        }
+    }.look;
+}
+
+/// Whether `j` drops the link record at `key`, then notes a link residue
+/// there, then records the path again, in that order.
+fn dropsThenNotesThenRecords(a: std.mem.Allocator, j: []const u8, key: []const u8) !bool {
+    const dropped = std.mem.indexOf(u8, j, try std.fmt.allocPrint(a, "\"delete\":\"paths\",\"key\":\"{s}\"", .{key})) orelse return false;
+    const noted = std.mem.indexOfPos(u8, j, dropped, try std.fmt.allocPrint(a, "\"key\":\"{s}\",\"set\":\"link_residue\"", .{key})) orelse return false;
+    _ = std.mem.indexOfPos(u8, j, noted, try std.fmt.allocPrint(a, "\"key\":\"{s}\",\"set\":\"paths\"", .{key})) orelse return false;
+    return true;
+}
+
+test "apply and rollback: the link record is dropped and a link residue noted in its place before a link not vouched for stands, so a run killed before its record is never vouched for by the record before it" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    defer mox.state.recovery.before_commit_point = null;
+    defer if (dropped_journal) |j| std.testing.allocator.free(j);
+
+    // apply: a plain link mox planted, re-pointed to one a secret builds.
+    const s = try withSecretFile(a, io, &tmp, "LNKDROP-4d5e");
+    const h = s.h;
+    const key = try mox.state.generation.encodeKey(a, try h.liveOf("lnk"));
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/lnk", "/nonexistent/plain\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try writeRepo(io, &tmp, "repo/src/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+    catchJournal(h.state);
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expect(try dropsThenNotesThenRecords(a, dropped_journal.?, key));
+    std.testing.allocator.free(dropped_journal.?);
+    dropped_journal = null;
+
+    // rollback: a link an earlier mox kept, put back where its record stands.
+    var tmp2 = std.testing.tmpDir(.{});
+    defer tmp2.cleanup();
+    const h2 = try setup(a, io, &tmp2);
+    const live = try h2.liveOf("lnk");
+    const old = "/nonexistent/EARLIER-DROP/x";
+    const displaced = try std.fmt.allocPrint(a, "\"lnk\":{{\"type\":\"link\",\"target\":\"{s}\",\"planted\":{{\"live\":\"{s}\",\"target\":\"{s}\",\"part\":\"{{part}}\"}}}}", .{
+        try mox.apply.applied.pctEncode(a, old),
+        try mox.apply.applied.pctEncode(a, live),
+        try mox.apply.applied.pctEncode(a, old),
+    });
+    try testutil.earlierState(h2, "20260101T000000Z", try testutil.earlierLink(h2, live, "lnk", old, false), displaced);
+    catchJournal(h2.state);
+    try std.testing.expectEqual(@as(u8, 0), (try h2.run(&.{ "mox", "rollback", "20260101T000000Z" })).rc);
+    try std.testing.expect(try dropsThenNotesThenRecords(a, dropped_journal.?, try mox.state.generation.encodeKey(a, live)));
+    const l = (try testutil.dumpOf(h2)).path(live).?;
+    try std.testing.expect(l.link.?.mark == .unmarked and l.link_residue == null);
+}
+
+test "upgrade: a tombstone an earlier mox left is noted as a link residue durably, whichever command commits first, a recovered fold included, and only where a link stands" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    const First = enum { remove, rollback, fold, private };
+    for ([_]First{ .remove, .rollback, .fold, .private }) |first| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const h = try setup(a, io, &tmp);
+        const live = try h.liveOf("lnk");
+        const f = try h.liveOf("f.txt");
+        // An earlier mox planted `lnk` from a secret and released it; the
+        // generation naming it has aged out, and its tombstone stays.
+        const f_record = try std.fmt.allocPrint(a, "\"{s}\":{{\"part\":\"{{part}}\",\"source_key\":\"f.txt\",\"kind\":\"file\",\"file\":{{\"sha256\":\"{s}\",\"cache_blob\":null,\"provenance_blob\":null}}}}", .{ try mox.state.generation.encodeKey(a, f), &mox.apply.applied.contentHashHex("one\n") });
+        const other = "\"other\":{\"type\":\"link\",\"target\":\"/nonexistent/other\"}";
+        try testutil.earlierState(h, "20260101T000000Z", f_record, other);
+        try writeRepo(io, &tmp, "repo/src/f.txt", "one\n");
+        try writeRepo(io, &tmp, "home/f.txt", "one\n");
+        const tombstones = "[\"lnk\"]\nreleased = true\n\n[\"gone\"]\nreleased = true\n";
+        if (first == .private) {
+            try writeRepo(io, &tmp, "state/private/.mox/attributes.toml", tombstones);
+        } else try writeRepo(io, &tmp, "repo/.mox/attributes.toml", tombstones);
+        try Io.Dir.cwd().symLink(io, "/nonexistent/AGED-SECRET-6c7d/x", live, .{});
+
+        switch (first) {
+            .remove => try std.testing.expectEqual(@as(u8, 0), (try h.runIn(h.home, &.{ "mox", "remove", "f.txt" })).rc),
+            .rollback => try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "rollback", "20260101T000000Z" })).rc),
+            .fold => {
+                // An earlier mox's run that did not finish, folded first.
+                const part = (try mox.state.draft.partOf(a, io, h.repo, h.home)).hex;
+                const line = try std.fmt.allocPrint(a, "{{\"base\":\"20260101T000000Z\\n\",\"expects_private\":false,\"holder\":\"1 - boot\",\"part\":\"{s}\",\"parts_entry\":{{\"home\":\"/h\",\"repo\":\"/r\"}},\"run_kind\":\"apply\",\"undoes\":null}}\n", .{&part});
+                const op = try std.fmt.allocPrint(a, "{{\"key\":\"{s}\",\"set\":\"residue\",\"value\":\"{s}\"}}\n", .{ try mox.state.generation.encodeKey(a, try h.liveOf("x")), &part });
+                try Io.Dir.cwd().createDirPath(io, try statePath(h, &.{ "v2", "pending" }));
+                try Io.Dir.cwd().writeFile(io, .{ .sub_path = try statePath(h, &.{ "v2", "pending", "20260101T000001Z.jsonl" }), .data = try std.mem.concat(a, u8, &.{ line, op }) });
+                try writeRepo(io, &tmp, "repo/src/f.txt", "two\n");
+                try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+            },
+            .private => {},
+        }
+        if (first != .private) {
+            // The generation the first command commits keeps the note.
+            const store = try mox.state.Store.init(a, h.state);
+            const cur = (try mox.state.recovery.readGeneration(a, io, store, try currentId(h), null)).?;
+            try std.testing.expect(cur.tombstones_seeded);
+            try std.testing.expect(cur.link_residue.contains(live));
+        }
+        const r = try h.runIn(h.home, &.{ "mox", "add", "lnk" });
+        try std.testing.expectEqual(@as(u8, 1), r.rc);
+        try std.testing.expect(contains(r.err, try tilde(a, "mox add: ~/lnk: an earlier mox kept a link here without saying whether a secret built it")));
+        if (first != .remove) continue;
+        // None is taken where no link stood.
+        const d = try testutil.dumpOf(h);
+        try std.testing.expect(d.path(try h.liveOf("gone")) == null or d.path(try h.liveOf("gone")).?.link_residue == null);
+        try Io.Dir.cwd().symLink(io, "/nonexistent/mine", try h.liveOf("gone"), .{});
+        try std.testing.expectEqual(@as(u8, 0), (try h.runIn(h.home, &.{ "mox", "add", "gone" })).rc);
+    }
+}
+
+test "residue rule: recording the same link under another spelling clears the residue the first spelling keeps" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try secretLink(a, io, &tmp, "LNKCLEAR-8e9f", "d/lnk");
+    const h = s.h;
+    try std.testing.expectEqual(@as(u8, 0), (try h.runIn(h.home, &.{ "mox", "remove", "d/lnk" })).rc);
+    try std.testing.expect((try testutil.dumpOf(h)).path(try h.liveOf("d/lnk")).?.link_residue != null);
+    try Io.Dir.rename(Io.Dir.cwd(), try h.liveOf("d"), Io.Dir.cwd(), try h.liveOf("realdir"), io);
+    try Io.Dir.cwd().symLink(io, "realdir", try h.liveOf("d"), .{});
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"realdir/lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/realdir/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    const d = try testutil.dumpOf(h);
+    try std.testing.expect(d.path(try h.liveOf("realdir/lnk")).?.link.?.mark == .secret);
+    if (d.path(try h.liveOf("d/lnk"))) |p| try std.testing.expect(p.link_residue == null);
+}
+
+test "apply: a link from a secret that fails to stand leaves the record it would have replaced and no residue" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try withSecretFile(a, io, &tmp, "LNKFAIL-0a1b");
+    const h = s.h;
+    const live = try h.liveOf("ro/lnk");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"ro/lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/ro/lnk", "/nonexistent/plain\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try Io.Dir.cwd().deleteFile(io, live);
+    const ro = try h.liveOf("ro");
+    try chmodPath(a, ro, 0o500);
+    defer chmodPath(a, ro, 0o755) catch {};
+    try writeRepo(io, &tmp, "repo/src/ro/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+    const r = try h.run(&.{ "mox", "apply" });
+    try std.testing.expect(r.rc != 0);
+    try std.testing.expect(contains(r.err, "symlink failed"));
+    const p = (try testutil.dumpOf(h)).path(live).?;
+    try std.testing.expect(p.link_residue == null);
+    try std.testing.expect(p.link.?.mark == .plain);
+    try std.testing.expectEqualSlices(u8, &mox.apply.applied.linkHash("/nonexistent/plain"), &p.link.?.sha256);
+}
+
+test "rollback: a link an earlier mox kept that fails to stand leaves no link residue" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try setup(a, io, &tmp);
+    const live = try h.liveOf("ro/lnk");
+    const displaced = try std.fmt.allocPrint(a, "\"ro/lnk\":{{\"type\":\"link\",\"target\":\"{s}\"}}", .{try mox.apply.applied.pctEncode(a, "/nonexistent/EARLIER-1c2d")});
+    try testutil.earlierState(h, "20260101T000000Z", "", displaced);
+    try writeRepo(io, &tmp, "repo/src/.zshrc", "z\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", try h.liveOf(".zshrc") })).rc);
+    const ro = try h.liveOf("ro");
+    try Io.Dir.cwd().createDirPath(io, ro);
+    try chmodPath(a, ro, 0o500);
+    defer chmodPath(a, ro, 0o755) catch {};
+    const rb = try h.run(&.{ "mox", "rollback", "20260101T000000Z" });
+    try std.testing.expect(rb.rc != 0);
+    try std.testing.expect(!exists(io, live));
+    if ((try testutil.dumpOf(h)).path(live)) |p| try std.testing.expect(p.link_residue == null);
+}
+
+test "hash rule: a link mox planted from a secret, moved or copied to another path, is refused by add and kept by its hash alone" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    for ([_]bool{ true, false }) |move| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const value = "HASHMOVE-4e5f";
+        const s = try secretLink(a, io, &tmp, value, "lnk");
+        const h = s.h;
+        const lnk = try h.liveOf("lnk");
+        const other = try h.liveOf("other");
+        if (move) {
+            try Io.Dir.rename(Io.Dir.cwd(), lnk, Io.Dir.cwd(), other, io);
+        } else try Io.Dir.cwd().symLink(io, try linkTargetOf(io, a, lnk), other, .{});
+        const r = try h.runIn(h.home, &.{ "mox", "add", "other" });
+        try std.testing.expectEqual(@as(u8, 1), r.rc);
+        try std.testing.expect(contains(r.err, try tilde(a, "mox add: ~/other: its target is one mox planted from a secret, so adding it could put the value in the repo")));
+        try std.testing.expect(!exists(io, try h.srcOf("other")));
+        try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nsymlink = true\n\n[\"other\"]\nsymlink = true\n");
+        try writeRepo(io, &tmp, "repo/src/other", "/nonexistent/plain\n");
+        const ap = try h.run(&.{ "mox", "apply", "--overwrite" });
+        try std.testing.expectEqual(@as(u8, 0), ap.rc);
+        try std.testing.expect(contains(ap.out, try tilde(a, "the snapshot keeps no target for ~/other: its target is one mox planted from a secret, so rollback cannot restore it")));
+        try std.testing.expect(!try stateHolds(h, value));
+    }
+}
+
+test "hash rule: a link re-pointed to the target of one mox planted from a secret is kept by commit as manual and noted by apply's dry run, whatever its own record says" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try secretLink(a, io, &tmp, "HASHCOMMIT-9a0b", "seclnk");
+    const h = s.h;
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"seclnk\"]\nsymlink = true\n\n[\"plainlnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/plainlnk", "/nonexistent/plain\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    const plainlnk = try h.liveOf("plainlnk");
+    try Io.Dir.cwd().deleteFile(io, plainlnk);
+    try Io.Dir.cwd().symLink(io, try linkTargetOf(io, a, try h.liveOf("seclnk")), plainlnk, .{});
+    // No value the run resolves is in that target any more: only the
+    // record of `seclnk` knows it.
+    try rotate(io, s.path, "HASHCOMMIT-NEW-7c8d");
+
+    const c = try h.run(&.{ "mox", "commit", "--dry-run" });
+    try std.testing.expectEqual(@as(u8, 1), c.rc);
+    try std.testing.expect(contains(c.out, try tilde(a, "  manual: ~/plainlnk (symlink target changed, but its target is one mox planted from a secret; keeping would put the value in the source -- edit the source directly)\n")));
+    try std.testing.expect(!contains(c.out, "HASHCOMMIT") and !contains(c.err, "HASHCOMMIT"));
+    try std.testing.expectEqualStrings("/nonexistent/plain\n", try read(io, a, try h.srcOf("plainlnk")));
+
+    const dry = try h.run(&.{ "mox", "apply", "--dry-run", "--overwrite" });
+    try std.testing.expectEqual(@as(u8, 0), dry.rc);
+    try std.testing.expect(contains(dry.out, try tilde(a, "  the snapshot would not keep a target for ~/plainlnk: its target is one mox planted from a secret, so rollback cannot restore it\n")));
+}
+
+test "hash rule: a copy of a link mox planted from a secret stays refused after mox re-points the original, while the snapshot of it is retained" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try secretLink(a, io, &tmp, "HASHROT-OLD-1c2d", "lnk");
+    const h = s.h;
+    try Io.Dir.cwd().symLink(io, try linkTargetOf(io, a, try h.liveOf("lnk")), try h.liveOf("copy"), .{});
+    try rotate(io, s.path, "HASHROT-NEW-3e4f");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expect(contains(try linkTargetOf(io, a, try h.liveOf("lnk")), "HASHROT-NEW"));
+    const r = try h.runIn(h.home, &.{ "mox", "add", "copy" });
+    try std.testing.expectEqual(@as(u8, 1), r.rc);
+    try std.testing.expect(contains(r.err, try tilde(a, "mox add: ~/copy: its target is one mox planted from a secret, so adding it")));
+    try std.testing.expect(!exists(io, try h.srcOf("copy")));
+}
+
+test "hash rule: a link of the user's sharing the target of a link an earlier mox released is not refused" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try setup(a, io, &tmp);
+    try testutil.earlierState(h, "20260101T000000Z", "", "");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"lnk\"]\nreleased = true\n");
+    const shared = "/nonexistent/SHARED-5a6b";
+    try Io.Dir.cwd().symLink(io, shared, try h.liveOf("lnk"), .{});
+    try Io.Dir.cwd().symLink(io, shared, try h.liveOf("mine"), .{});
+    const released = try h.runIn(h.home, &.{ "mox", "add", "lnk" });
+    try std.testing.expectEqual(@as(u8, 1), released.rc);
+    try std.testing.expect(contains(released.err, try tilde(a, "mox add: ~/lnk: an earlier mox kept a link here without saying whether a secret built it")));
+    const r = try h.runIn(h.home, &.{ "mox", "add", "mine" });
+    try std.testing.expectEqual(@as(u8, 0), r.rc);
+    try std.testing.expect(exists(io, try h.srcOf("mine")));
+}
+
+test "hash rule: a twin of a released secret link reached only through a path whose identity cannot be read is refused by its target" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try secretLink(a, io, &tmp, "LNKLOCK-2c3d", "locked/lnk");
+    const h = s.h;
+    try std.testing.expectEqual(@as(u8, 0), (try h.runIn(h.home, &.{ "mox", "remove", "locked/lnk" })).rc);
+    try Io.Dir.hardLink(Io.Dir.cwd(), try h.liveOf("locked/lnk"), Io.Dir.cwd(), try h.liveOf("twin"), io, .{});
+    const locked = try h.liveOf("locked");
+    try chmodPath(a, locked, 0o000);
+    defer chmodPath(a, locked, 0o755) catch {};
+    const r = try h.runIn(h.home, &.{ "mox", "add", "twin" });
+    try std.testing.expectEqual(@as(u8, 1), r.rc);
+    try std.testing.expect(contains(r.err, try tilde(a, "mox add: ~/twin: its target is one mox planted from a secret")));
+    try std.testing.expect(!exists(io, try h.srcOf("twin")));
+}
+
+test "identity rule: while a recorded path cannot be read, an add it has no part in, of a new file or a link of the user's own, is not refused" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try secretLink(a, io, &tmp, "LOCKEDREC-8c9d", "locked/lnk");
+    const h = s.h;
+    try writeRepo(io, &tmp, "repo/src/locked/f.conf", try std.fmt.allocPrint(a, "token={s}\n", .{s.ref}));
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try writeRepo(io, &tmp, "home/fresh.txt", "fresh\n");
+    try Io.Dir.cwd().symLink(io, "/nonexistent/mine", try h.liveOf("mine"), .{});
+    const locked = try h.liveOf("locked");
+    try chmodPath(a, locked, 0o000);
+    defer chmodPath(a, locked, 0o755) catch {};
+    for ([_][]const u8{ "fresh.txt", "mine" }) |name| {
+        const r = try h.runIn(h.home, &.{ "mox", "add", name });
+        try std.testing.expectEqual(@as(u8, 0), r.rc);
+        try std.testing.expect(exists(io, try h.srcOf(name)));
+    }
+}
+
+test "residue rule: recording a link under another spelling leaves a residue whose sha256 is another link's" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try secretLink(a, io, &tmp, "ALIASKEEP-6a7b", "d/lnk");
+    const h = s.h;
+    try std.testing.expectEqual(@as(u8, 0), (try h.runIn(h.home, &.{ "mox", "remove", "d/lnk" })).rc);
+    // `d` comes to name `B`, where mox records a plain link, then `A`,
+    // where the released one stands.
+    const d = try h.liveOf("d");
+    try Io.Dir.rename(Io.Dir.cwd(), d, Io.Dir.cwd(), try h.liveOf("A"), io);
+    try Io.Dir.cwd().createDirPath(io, try h.liveOf("B"));
+    try Io.Dir.cwd().symLink(io, "B", d, .{});
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"B/lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/B/lnk", "/nonexistent/plain\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expect((try testutil.dumpOf(h)).path(try h.liveOf("d/lnk")).?.link_residue != null);
+    try Io.Dir.cwd().deleteFile(io, d);
+    try Io.Dir.cwd().symLink(io, "A", d, .{});
+    const r = try h.runIn(h.home, &.{ "mox", "add", "d/lnk" });
+    try std.testing.expectEqual(@as(u8, 1), r.rc);
+    try std.testing.expect(contains(r.err, try tilde(a, "mox add: ~/d/lnk: mox planted a link here from a secret")));
+}
+
+test "doctor: a quarantined journal an earlier mox wrote lists its links without their targets" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const h = try setup(a, io, &tmp);
+    try writeRepo(io, &tmp, "repo/src/.zshrc", "z\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    const part = (try mox.state.draft.partOf(a, io, h.repo, h.home)).hex;
+    const header = try std.fmt.allocPrint(a, "{{\"base\":\"x\\n\",\"expects_private\":false,\"holder\":\"1 - boot\",\"part\":\"{s}\",\"parts_entry\":{{\"home\":\"/h\",\"repo\":\"/r\"}},\"run_kind\":\"apply\",\"undoes\":null}}\n", .{&part});
+    const op = "{\"key\":\"lnk\",\"set\":\"displaced\",\"value\":{\"root\":null,\"target\":\"/nonexistent/QUARANTINED-5c6d\",\"type\":\"link\"}}\n";
+    const path = try statePath(h, &.{ "v2", "quarantine", "20250101T000000Z.jsonl" });
+    try Io.Dir.cwd().createDirPath(io, try statePath(h, &.{ "v2", "quarantine" }));
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try std.mem.concat(a, u8, &.{ header, op }) });
+
+    const r = try h.run(&.{ "mox", "doctor" });
+    try std.testing.expect(!contains(r.out, "QUARANTINED-5c6d"));
+    try std.testing.expect(contains(r.out, try std.fmt.allocPrint(a, "    displaced lnk link (kept by an earlier mox; journal {s} keeps it under key lnk)\n", .{path})));
 }
 
 test "diff: a value trimmed to fewer bytes than a fragment masks no text in another file" {
@@ -3611,7 +4989,7 @@ test "readers: recovery that writes waits for a running reader before it folds, 
     try std.testing.expectEqual(@as(u8, 0), r.rc);
     try std.testing.expectEqual(@as(usize, 1), waits);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, r.err, "waiting for a running mox command that reads the state"));
-    try std.testing.expect(!exists(io, try statePath(h, &.{ "v2", "pending", try std.fmt.allocPrint(a, "{s}.jsonl", .{jid}) })));
+    try std.testing.expect(!exists(io, try statePath(h, &.{ "v2", "pending", try std.fmt.allocPrint(a, "{s}.v3.jsonl", .{jid}) })));
 }
 
 test "uninstall: a readers lock it cannot take exclusive stops it before it removes or forgets anything" {
@@ -3759,6 +5137,57 @@ test "add -r: one file mox wrote a secret into keeps every file of the directory
     try std.testing.expect(contains(r.err, "app.cfg: mox wrote a secret into this file"));
     try std.testing.expect(contains(r.err, "mox add: nothing was added\n"));
     try std.testing.expect(!exists(io, try h.srcOf(".conf.d/plain.cfg")));
+}
+
+test "add: a link mox planted from a secret and stopped managing is refused, re-pointed or not and in a tree, until mox records the path again or under --cleartext-secrets" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try withSecretFile(a, io, &tmp, "LNKADD-2b3c");
+    const h = s.h;
+    const live = try h.liveOf("sub/lnk");
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"sub/lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/sub/lnk", try std.fmt.allocPrint(a, "/nonexistent/{s}/x\n", .{s.ref}));
+    try writeRepo(io, &tmp, "repo/src/sub/plain", "p\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    try std.testing.expectEqual(@as(u8, 0), (try h.runIn(h.home, &.{ "mox", "remove", "sub/lnk" })).rc);
+    try std.testing.expectEqual(@as(u8, 0), (try h.runIn(h.home, &.{ "mox", "remove", "sub/plain" })).rc);
+
+    const why = try tilde(a, "mox add: ~/sub/lnk: mox planted a link here from a secret, so adding it could put the value in the repo. Write its source with the secret's reference, or pass --cleartext-secrets to add it as it is\n");
+    for ([_][]const []const u8{ &.{ "mox", "add", "sub/lnk" }, &.{ "mox", "add", "-r", "sub" } }) |argv| {
+        const r = try h.runIn(h.home, argv);
+        try std.testing.expectEqual(@as(u8, 1), r.rc);
+        try std.testing.expect(contains(r.err, why));
+        try std.testing.expect(contains(r.err, "mox add: nothing was added\n"));
+        try std.testing.expect(!contains(r.err, "LNKADD-2b3c"));
+        try std.testing.expect(!exists(io, try h.srcOf("sub/lnk")));
+        try std.testing.expect(!exists(io, try h.srcOf("sub/plain")));
+    }
+
+    // mox keeps nothing to tell a re-point from the link it planted.
+    try Io.Dir.cwd().deleteFile(io, live);
+    try Io.Dir.cwd().symLink(io, "/nonexistent/elsewhere", live, .{});
+    const repointed = try h.runIn(h.home, &.{ "mox", "add", "sub/lnk" });
+    try std.testing.expectEqual(@as(u8, 1), repointed.rc);
+    try std.testing.expect(contains(repointed.err, why));
+
+    const forced = try h.runIn(h.home, &.{ "mox", "add", "--cleartext-secrets", "sub/lnk" });
+    try std.testing.expectEqual(@as(u8, 0), forced.rc);
+    try std.testing.expect(contains(try read(io, a, try h.srcOf("sub/lnk")), "/nonexistent/elsewhere"));
+
+    // Once mox records the path again, a release of it leaves nothing that
+    // refuses.
+    try writeRepo(io, &tmp, "repo/.mox/attributes.toml", "[\"sub/lnk\"]\nsymlink = true\n");
+    try writeRepo(io, &tmp, "repo/src/sub/lnk", "/nonexistent/plain-again\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply", "--overwrite" })).rc);
+    try std.testing.expectEqual(@as(u8, 0), (try h.runIn(h.home, &.{ "mox", "remove", "sub/lnk" })).rc);
+    const again = try h.runIn(h.home, &.{ "mox", "add", "sub/lnk" });
+    try std.testing.expectEqual(@as(u8, 0), again.rc);
+    try std.testing.expect(contains(try read(io, a, try h.srcOf("sub/lnk")), "/nonexistent/plain-again"));
 }
 
 test "rollback: two secret lines of one shape holding different values are refused, never swapped" {

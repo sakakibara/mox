@@ -101,7 +101,7 @@ pub fn claimFrom(arena: std.mem.Allocator, io: Io, dirs: Dirs, how: Claim, now: 
         switch (how) {
             .journal => {
                 try durable.makeDir(io, dirs.pending);
-                const path = try std.fmt.allocPrint(arena, "{s}{c}{s}.jsonl", .{ dirs.pending, std.fs.path.sep, candidate });
+                const path = try std.fmt.allocPrint(arena, "{s}{c}{s}{s}", .{ dirs.pending, std.fs.path.sep, candidate, @import("journal.zig").suffix });
                 const f = Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = durable.privateFile() }) catch |e| switch (e) {
                     error.PathAlreadyExists => continue,
                     else => return e,

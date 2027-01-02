@@ -107,24 +107,124 @@ pub const Restored = struct {
     refused: []const Refused = &.{},
 };
 
-/// Where a refused entry's content is: a file's kept copy, the target a
-/// link held, or the generation and key a directory is kept under; for a
-/// file whose content was not kept, nowhere.
+/// Where a refused entry's content is: a file's kept copy, the link as
+/// `LinkShown` names it, or the generation and key a directory is kept
+/// under; for a file whose content was not kept, nowhere.
 pub const Copy = union(enum) {
     none,
     blob: []const u8,
-    target: []const u8,
+    link: LinkShown,
     entry: struct { gen: []const u8, key: []const u8 },
 
     pub fn format(c: Copy, w: *Io.Writer) Io.Writer.Error!void {
         switch (c) {
             .none => try w.writeAll("its content was not kept"),
             .blob => |p| try w.print("the snapshot copy is at {s}", .{p}),
-            .target => |t| try w.print("the link it held points to {s}", .{t}),
+            .link => |l| try w.print("{f}", .{l}),
             .entry => |e| try w.print("generation {s} keeps it under key {s}", .{ e.gen, e.key }),
         }
     }
 };
+
+/// A displaced link, `entry`, kept under `key` in `kept_in`, as every
+/// listing and refusal prints it: `link -> <target>` when its target was
+/// kept; `link (not kept: <reason>)` when it was not; for one an earlier
+/// version kept, `link (kept by an earlier mox; <where> keeps it under key
+/// <k>)`, its target unprinted, since an earlier version also kept targets
+/// a secret built.
+pub const LinkShown = struct {
+    entry: state.generation.Displaced,
+    kept_in: state.draft.KeptIn,
+    key: []const u8,
+    /// Written `~` in a path the reason names.
+    home: []const u8,
+
+    pub fn format(l: LinkShown, w: *Io.Writer) Io.Writer.Error!void {
+        if (l.reason()) |r| return w.print("link (not kept: {f})", .{r});
+        if (l.entry.sha256 == null) return w.print("link (kept by an earlier mox; {f} keeps it under key {s})", .{ l.kept_in, l.key });
+        try w.print("link -> {s}", .{l.entry.target orelse ""});
+    }
+
+    /// Why its target was not kept, as `Reason` prints it.
+    pub fn reason(l: LinkShown) ?Reason {
+        return .{ .reason = .{ .why = l.entry.not_kept orelse return null, .at = l.entry.not_kept_at }, .home = l.home };
+    }
+};
+
+/// The line naming a link whose snapshot keeps no target, for `reason`,
+/// `shown` (formatted with `{f}`) naming it as the run does; `would` for a
+/// dry run.
+pub fn writeLinkNote(w: *Io.Writer, shown: anytype, reason: state.generation.LinkReason, home: []const u8, would: bool) Io.Writer.Error!void {
+    try w.print("  the snapshot {s} target for {f}: {f}, so rollback cannot restore it\n", .{ if (would) "would not keep a" else "keeps no", shown, Reason{ .reason = reason, .home = home } });
+}
+
+/// `path` with `home` written `~`, as a run's notes name it, for
+/// `writeLinkNote`.
+pub const HomePath = struct {
+    home: []const u8,
+    path: []const u8,
+
+    pub fn format(s: HomePath, w: *Io.Writer) Io.Writer.Error!void {
+        if (!parent_link.underHome(s.path, s.home)) return w.writeAll(s.path);
+        try w.print("~{s}", .{s.path[std.mem.trimEnd(u8, s.home, "/\\").len..]});
+    }
+};
+
+/// Every symlink under the live directory `dir_live`, at any depth, as
+/// `saveTree` would keep it, read without following any link; none past
+/// the depth `saveTree` refuses, or below a directory that cannot be read.
+pub fn treeLinks(arena: std.mem.Allocator, io: Io, dir_live: []const u8) ![]const TreeSymlink {
+    var out: std.ArrayList(TreeSymlink) = .empty;
+    try linksUnder(arena, io, dir_live, 0, &out);
+    return out.items;
+}
+
+fn linksUnder(arena: std.mem.Allocator, io: Io, dir_live: []const u8, depth: usize, out: *std.ArrayList(TreeSymlink)) !void {
+    if (depth >= tree_max_depth) return;
+    var dir = Io.Dir.cwd().openDir(io, dir_live, .{ .iterate = true, .follow_symlinks = false }) catch return;
+    defer dir.close(io);
+    for (try dirent.sorted(arena, io, dir)) |e| {
+        const child = try std.fs.path.join(arena, &.{ dir_live, e.name });
+        switch (e.kind) {
+            .sym_link => {
+                var buf: [std.fs.max_path_bytes]u8 = undefined;
+                const n = Io.Dir.cwd().readLink(io, child, &buf) catch continue;
+                try out.append(arena, .{ .live = child, .target = try arena.dupe(u8, buf[0..n]) });
+            },
+            .directory => try linksUnder(arena, io, child, depth + 1, out),
+            else => {},
+        }
+    }
+}
+
+/// Why mox keeps no target of a link, as it says so: the path another
+/// record or residue names it from, written `~` under `home`, when that
+/// gave the reason.
+pub const Reason = struct {
+    reason: state.generation.LinkReason,
+    home: []const u8,
+
+    pub fn format(r: Reason, w: *Io.Writer) Io.Writer.Error!void {
+        if (r.reason.at) |at| return writeAliasReason(w, r.reason.why, HomePath{ .home = r.home, .path = at });
+        try w.writeAll(switch (r.reason.why) {
+            .secret => "its target held a secret mox resolved",
+            .secret_target => "its target is one mox planted from a secret",
+            .unmarked => "an earlier mox recorded it without saying whether a secret built it",
+            .unmarked_residue => "an earlier mox kept a link here without saying whether a secret built it",
+        });
+    }
+};
+
+/// The reason `why` that the record or residue at `at` (formatted with
+/// `{f}`), a path naming the same link, gives: it says what mox did there,
+/// never that mox planted the link judged.
+pub fn writeAliasReason(w: *Io.Writer, why: state.generation.NotKept, at: anytype) Io.Writer.Error!void {
+    switch (why) {
+        .secret, .secret_target => try w.print("a link mox planted from a secret at {f}, which names this path, held a secret mox resolved", .{at}),
+        .unmarked => try w.print("an earlier mox recorded a link at {f}, which names this path, without saying whether a secret built it", .{at}),
+        .unmarked_residue => try w.print("an earlier mox kept a link at {f}, which names this path, without saying whether a secret built it", .{at}),
+    }
+}
 
 pub const Refused = struct {
     live_path: []const u8,
@@ -164,6 +264,8 @@ pub const Refused = struct {
         missing,
         /// Its content may have held a secret, and was not kept.
         not_kept,
+        /// A link whose target was not kept; `copy` says why.
+        link_not_kept,
     };
 };
 
@@ -184,7 +286,7 @@ fn entryRefusal(io: Io, st: *const state.Draft, home: []const u8, live: []const 
     const recorded = st.readSymlinkRecord(live) orelse return why;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = Io.Dir.cwd().readLink(io, live, &buf) catch return why;
-    return if (applied.sameSymlinkTarget(buf[0..n], recorded.target)) null else why;
+    return if (recorded.matches(buf[0..n])) null else why;
 }
 
 /// Keep `bytes`, what a partial re-patch is about to replace at `live`, in
@@ -201,12 +303,7 @@ pub fn keepBytes(st: *state.Draft, home: []const u8, live: []const u8, bytes: []
 fn keepReplaced(arena: std.mem.Allocator, io: Io, st: *state.Draft, home: []const u8, live: []const u8, incoming: ?[]const u8) !void {
     switch (applied.inspectSymSite(io, arena, live)) {
         .absent, .directory => {},
-        .symlink => |target| {
-            try st.saveSymlink(home, live, target);
-            if (st.readSymlinkRecord(live)) |rec| {
-                if (applied.sameSymlinkTarget(rec.target, target)) try st.notePlanted(home, live, target, rec.part);
-            }
-        },
+        .symlink => |target| try st.keepLink(home, live, target),
         .other => {
             if (write_mod.guardLiveRead(io, live) == .special) return;
             const bytes = try Io.Dir.cwd().readFileAlloc(io, live, arena, .limited(64 * 1024 * 1024));
@@ -226,9 +323,10 @@ pub const Withheld = struct {
 /// Restore every entry generation `src` displaced onto `home`, records kept
 /// in step through `st`: a restored file is no longer a link mox planted, a
 /// restored link is one when the generation noted it planted, else no link
-/// is recorded. A live path in `skip` is withheld from the whole-file write
-/// and handed to `skipped` instead; what the restore replaces is kept in
-/// `st`'s own displaced history.
+/// is recorded. A link whose target was not kept is refused. A live path in
+/// `skip` is withheld from the whole-file write and handed to `skipped`
+/// instead; what the restore replaces is kept in `st`'s own displaced
+/// history.
 pub fn restoreExcept(
     arena: std.mem.Allocator,
     io: Io,
@@ -270,9 +368,12 @@ pub fn restoreExcept(
                     else => try refused.append(arena, .{ .live_path = live, .copy = copy, .why = .failed, .reason = @errorName(e) }),
                 };
             },
-            .link => restoreLink(arena, io, st, d, live, home, &planted, &result, &refused) catch |e| switch (e) {
-                error.OutOfMemory => return e,
-                else => try refused.append(arena, .{ .live_path = live, .copy = .{ .target = d.target orelse "" }, .why = .failed, .reason = @errorName(e) }),
+            .link => {
+                const shown: LinkShown = .{ .entry = d, .kept_in = st.keptIn(src.id), .key = key, .home = home };
+                restoreLink(arena, io, st, d, live, home, &planted, shown, &result, &refused) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => try refused.append(arena, .{ .live_path = live, .copy = .{ .link = shown }, .why = .failed, .reason = @errorName(e) }),
+                };
             },
         }
     }
@@ -396,6 +497,11 @@ fn fill(arena: std.mem.Allocator, io: Io, st: *state.Draft, live: []const u8, co
     return .{ .bytes = bytes };
 }
 
+/// Restore the displaced link `d` at `live`. One whose target was kept is
+/// recorded rolled back when the generation noted it planted: plain, or
+/// unmarked when an earlier version kept it, since that version kept a
+/// target a secret built too. Else no link is recorded, and one an earlier
+/// version kept leaves a link residue for that reason.
 fn restoreLink(
     arena: std.mem.Allocator,
     io: Io,
@@ -404,17 +510,23 @@ fn restoreLink(
     live: []const u8,
     home: []const u8,
     planted: *const std.StringHashMap(state.generation.Planted),
+    shown: LinkShown,
     result: *Restored,
     refused: *std.ArrayList(Refused),
 ) !void {
-    const target = d.target orelse return;
+    const hash = d.sha256 orelse applied.linkHash(d.target orelse return);
     // The link is already there: nothing is restored, records and all.
     switch (applied.inspectSymSite(io, arena, live)) {
-        .symlink => |cur| if (applied.sameSymlinkTarget(cur, target)) return,
+        .symlink => |cur| if (std.mem.eql(u8, &applied.linkHash(cur), &hash)) return,
         else => {},
     }
+    if (d.not_kept != null) {
+        try refused.append(arena, .{ .live_path = live, .copy = .{ .link = shown }, .why = .link_not_kept });
+        return;
+    }
+    const target = d.target orelse return;
     if (entryRefusal(io, st, home, live)) |why| {
-        try refused.append(arena, .{ .live_path = live, .copy = .{ .target = target }, .why = why });
+        try refused.append(arena, .{ .live_path = live, .copy = .{ .link = shown }, .why = why });
         return;
     }
     if (std.fs.path.dirname(live)) |parent| try Io.Dir.cwd().createDirPath(io, parent);
@@ -423,14 +535,22 @@ fn restoreLink(
         .absent => {},
         else => try Io.Dir.cwd().deleteFile(io, live),
     }
-    try Io.Dir.cwd().symLink(io, target, live, .{});
     // A link the generation notes as planted is recorded as rolled back,
     // under the part its planting named: drift until applied again. Any
-    // other link is left with no record, as a link the user made reads.
+    // other link is left with no record, as a link the user made reads, the
+    // record of what stood here going before the link stands; one an
+    // earlier version kept is not vouched for, noted before it stands.
+    const earlier = d.sha256 == null;
     const was = planted.get(live);
-    if (was != null and applied.sameSymlinkTarget(was.?.target, target)) {
-        try st.recordRolledBackLink(live, target, was.?.part);
-    } else try st.forget(live);
+    const noted = was != null and std.mem.eql(u8, &was.?.hash(), &hash);
+    const source_key = if (st.entry(live)) |e| e.source_key else null;
+    if (!noted) try st.forget(live);
+    const planting = if (earlier) try st.notePlanting(live, .{ .sha256 = hash }) else null;
+    Io.Dir.cwd().symLink(io, target, live, .{}) catch |e| {
+        if (planting) |p| try st.unnotePlanting(live, p);
+        return e;
+    };
+    if (noted) try st.recordRolledBackLink(live, target, was.?.part, if (earlier) .unmarked else .plain, source_key);
     result.count += 1;
 }
 

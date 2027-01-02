@@ -161,6 +161,7 @@ fn rollbackOpened(ctx: *app.Ctx, a: cli.Args(Spec), st: *mox.state.Draft) anyerr
             .dir_over_link => try ctx.err.print("  ERROR   {f} (not restored: a symlink sits where the snapshot has a directory; {f})\n", .{ shown, r.copy }),
             .missing => try ctx.err.print("  ERROR   {f} (not restored: the snapshot copy at {s} is missing or damaged)\n", .{ shown, r.copy.blob }),
             .not_kept => try ctx.err.print("  ERROR   {f} (not restored: no line of it was kept, since each may have held a secret mox wrote)\n", .{shown}),
+            .link_not_kept => try ctx.err.print("  ERROR   {f} (not restored: {f}, so the snapshot kept no target; re-apply its source, or recreate the link by hand)\n", .{ shown, r.copy.link.reason().? }),
         }
         failed += 1;
     }

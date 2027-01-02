@@ -460,10 +460,14 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
         const links = try stale.managedLinks(ctx.alloc, tree.files);
         const jc: mox.apply.removable.Ctx = .{ .home = home, .keep = &scan.keep, .kept = &inodes, .ruleset = &ruleset, .links = &links };
         for (cands) |c| {
-            if (try mox.apply.removable.judge(ctx.alloc, ctx.io, jc, c.live_path, mox.apply.removable.wroteOf(c)) != .remove) continue;
-            if (c.kind == .symlink) {
-                try diffLinkRemoval(ctx, st, sty, stat_mode, c.live_path, c.target, &total, &changed);
-            } else try diffOne(ctx, st, sty, stat_mode, c.live_path, "", &.{}, &total, &changed);
+            const found = switch (try mox.apply.removable.judge(ctx.alloc, ctx.io, jc, c.live_path, mox.apply.removable.wroteOf(c))) {
+                .remove => |f| f,
+                else => continue,
+            };
+            switch (found) {
+                .link => |target| try diffLinkRemoval(ctx, st, sty, stat_mode, c.live_path, target, &total, &changed),
+                .file => try diffOne(ctx, st, sty, stat_mode, c.live_path, "", &.{}, &total, &changed),
+            }
         }
         // A file a live generator no longer produces, which apply would prune.
         for (try status_mod.judgeDropped(ctx, st, tree, &ruleset, &scan, dropped.items)) |j| {
