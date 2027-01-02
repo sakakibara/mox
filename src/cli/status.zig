@@ -584,7 +584,7 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
                 try omittedRow(ctx, st, rows, &tally, &units, file.live_path, shown, "");
                 continue;
             }
-            const target = std.mem.trim(u8, composed.?, " \t\r\n");
+            const target = (try mox.provenance.map.linkTarget(ctx.alloc, composed.?, &.{})).target;
             const site = mox.apply.applied.inspectSymSite(ctx.io, ctx.alloc, file.live_path);
             const recorded_target = st.readSymlink(file.live_path);
             const written = try mox.apply.removable.writtenFile(ctx.alloc, ctx.io, st, context.paths.home, file.live_path);

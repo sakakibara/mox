@@ -2562,7 +2562,7 @@ test "diff: a link mox planted shows as a redacted line, so a secret rotated or 
     const short = try h.run(&.{ "mox", "diff" });
     try std.testing.expect(!contains(try testutil.withoutTmpPath(h, short.out), "q2"));
     try std.testing.expect(!contains(try testutil.withoutTmpPath(h, short.out), "q1"));
-    try std.testing.expect(contains(short.out, "@@ -1,2 +1,2 @@\n-" ++ redacted_line ++ "\n-" ++ redacted_line ++ "\n+symlink -> /nonexistent/" ++ redacted_secret ++ "\n+" ++ redacted_secret ++ "/y\n"));
+    try std.testing.expect(contains(short.out, "@@ -1,2 +1,2 @@\n-" ++ redacted_line ++ "\n-" ++ redacted_line ++ "\n+symlink -> " ++ redacted_secret ++ "\n+" ++ redacted_secret ++ "\n"));
 }
 
 test "diff: a secret whose edges a link target trims off is masked wherever diff prints it" {

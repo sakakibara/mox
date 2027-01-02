@@ -201,24 +201,23 @@ const LiveMask = struct {
     }
 };
 
-/// Every form of every secret value this run resolved: diff composes
-/// every file before it prints one, so these are the values of the whole
-/// source, whichever file prints. A value with the whitespace at its edges
-/// trimmed, as a link target trims it, is a form too, from
-/// `shapes.min_fragment` bytes like a line of a value of several lines.
+/// Every form of every secret value this run resolved
+/// (`shapes.resolvedForms`): diff composes every file before it prints
+/// one, so these are the values of the whole source, whichever file
+/// prints.
 fn runForms(st: *State, arena: std.mem.Allocator) !shapes.Forms {
-    const all = if (st.secrets) |c| try c.values(arena) else &.{};
-    var values: std.ArrayList([]const u8) = .empty;
-    try values.appendSlice(arena, all);
-    for (all) |v| {
-        const t = std.mem.trim(u8, v, link_trim);
-        if (t.len >= shapes.min_fragment and t.len < v.len) try values.append(arena, t);
-    }
-    return shapes.writtenForms(arena, values.items);
+    return shapes.resolvedForms(arena, if (st.secrets) |c| try c.values(arena) else &.{});
 }
 
-/// The composed side of a diff, masked.
-fn composedShown(arena: std.mem.Allocator, forms: shapes.Forms, lines: []const []const u8, hunks: []const Hunk, segments: []const mox.provenance.map.Segment) ![]const []const u8 {
+/// What a diff's composed side is: a file's content, or the line of the
+/// link apply makes, its target already masked as apply masks it
+/// (`shapes.linkShown`).
+const Composed = enum { file, link };
+
+/// The composed side of a diff as it prints: a file's masked, a link's line
+/// as it is.
+fn composedShown(arena: std.mem.Allocator, kind: Composed, forms: shapes.Forms, lines: []const []const u8, hunks: []const Hunk, segments: []const mox.provenance.map.Segment) ![]const []const u8 {
+    if (kind == .link) return lines;
     const m: ComposedMask = .{ .forms = forms, .spans = try shapes.secretSpans(arena, lines, segments, forms) };
     return shownLines(arena, lines, hunks, .composed, m, ComposedMask.show);
 }
@@ -487,22 +486,19 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
     return if (refused) 1 else 0;
 }
 
-/// The bytes a link target drops from each edge of the render.
-const link_trim = " \t\r\n";
-
 /// The line a symlink to `target` shows as.
 fn linkLine(arena: std.mem.Allocator, target: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "symlink -> {s}\n", .{target});
 }
 
 /// Diff a symlink source as apply decides it (`symlinkDisposition`):
-/// nothing when the link is in place, else the line of the link apply makes
-/// replacing what is there -- an old link, shown as
-/// `<mox:redacted-line>`; a file's content, or `file (unreadable)`; or one
-/// line naming the kind of any other entry. A drifted site shows what
-/// `apply --overwrite` puts there, as a drifted file does; one apply leaves
-/// in place under a symlinked directory is reported instead. `home`
-/// shortens the path in that report.
+/// nothing when the link is in place, else the line of the link apply
+/// makes, its target masked as apply masks it, replacing what is there --
+/// an old link, shown as `<mox:redacted-line>`; a file's content, or
+/// `file (unreadable)`; or one line naming the kind of any other entry. A
+/// drifted site shows what `apply --overwrite` puts there, as a drifted
+/// file does; one apply leaves in place under a symlinked directory is
+/// reported instead. `home` shortens the path in that report.
 fn diffSymlink(
     ctx: *app.Ctx,
     st: *State,
@@ -515,7 +511,8 @@ fn diffSymlink(
     total: *Stat,
     changed: *usize,
 ) !void {
-    const target = std.mem.trim(u8, composed_bytes, link_trim);
+    const link = try mox.provenance.map.linkTarget(ctx.alloc, composed_bytes, prov_segments);
+    const target = link.target;
     const site = mox.apply.applied.inspectSymSite(ctx.io, ctx.alloc, live_path);
     const written = try mox.apply.removable.writtenFile(ctx.alloc, ctx.io, st, ctx.context.?.paths.home, live_path);
     if (mox.apply.drift.symlinkDisposition(site, st.readSymlink(live_path), target, written != null) == .unchanged) return;
@@ -525,37 +522,21 @@ fn diffSymlink(
         try ctx.err.print("mox diff: {f}: {s}\n", .{ display.of(live_path, home), mox.apply.parent_link.reason });
         return;
     }
-    const link = try linkLine(ctx.alloc, target);
-    // The trim drops the composed lines before the target; the target's
-    // secret lines must still line up with its provenance.
-    const lead = composed_bytes.len - std.mem.trimStart(u8, composed_bytes, link_trim).len;
-    const prov = try linesFrom(ctx.alloc, prov_segments, std.mem.count(u8, composed_bytes[0..lead], "\n"));
+    const values = if (st.secrets) |c| try c.values(ctx.alloc) else &.{};
+    const line = try linkLine(ctx.alloc, try shapes.linkShown(ctx.alloc, target, link.segments, values));
     const live: []const u8 = switch (site) {
         .absent => "",
-        .symlink => |cur| return diffLinkLines(ctx, st, sty, stat_mode, live_path, try linkLine(ctx.alloc, cur), true, link, prov, total, changed),
+        .symlink => |cur| return diffLinkLines(ctx, st, sty, stat_mode, live_path, try linkLine(ctx.alloc, cur), true, .link, line, link.segments, total, changed),
         .directory => "directory\n",
         .other => switch (mox.apply.write.guardLiveRead(ctx.io, live_path)) {
             .special => |k| try std.fmt.allocPrint(ctx.alloc, "{s}\n", .{@tagName(k)}),
             .readable, .absent => if (try readLive(ctx, live_path)) |content|
-                return diffContent(ctx, st, sty, stat_mode, live_path, content, true, link, prov, total, changed)
+                return diffContent(ctx, st, sty, stat_mode, live_path, content, true, .link, line, link.segments, total, changed)
             else
                 "file (unreadable)\n",
         },
     };
-    try diffLinkLines(ctx, st, sty, stat_mode, live_path, live, false, link, prov, total, changed);
-}
-
-/// `segments` for the output with its first `n` lines dropped.
-fn linesFrom(arena: std.mem.Allocator, segments: []const mox.provenance.map.Segment, n: usize) ![]const mox.provenance.map.Segment {
-    if (n == 0) return segments;
-    var out: std.ArrayList(mox.provenance.map.Segment) = .empty;
-    for (segments) |s| {
-        const end = @as(usize, s.out_start) + s.out_len;
-        if (end <= n) continue;
-        const start = @max(s.out_start, n);
-        try out.append(arena, .{ .out_start = @intCast(start - n), .out_len = @intCast(end - start), .origin = s.origin });
-    }
-    return out.items;
+    try diffLinkLines(ctx, st, sty, stat_mode, live_path, live, false, .link, line, link.segments, total, changed);
 }
 
 /// A symlink mox planted that apply would remove, shown as its line going
@@ -570,7 +551,7 @@ fn diffLinkRemoval(
     total: *Stat,
     changed: *usize,
 ) !void {
-    try diffLinkLines(ctx, st, sty, stat_mode, live_path, try linkLine(ctx.alloc, target), true, "", &.{}, total, changed);
+    try diffLinkLines(ctx, st, sty, stat_mode, live_path, try linkLine(ctx.alloc, target), true, .file, "", &.{}, total, changed);
 }
 
 /// `found`, what stands where mox planted a link, shown going away as apply
@@ -588,7 +569,7 @@ fn diffFoundRemoval(
 ) !void {
     switch (found) {
         .link => |target| try diffLinkRemoval(ctx, st, sty, stat_mode, live_path, target, total, changed),
-        .file => |content| try diffContent(ctx, st, sty, stat_mode, live_path, content, false, "", &.{}, total, changed),
+        .file => |content| try diffContent(ctx, st, sty, stat_mode, live_path, content, false, .file, "", &.{}, total, changed),
     }
 }
 
@@ -606,18 +587,18 @@ fn diffLinkReplace(
     total: *Stat,
     changed: *usize,
 ) !void {
-    try diffLinkLines(ctx, st, sty, stat_mode, live_path, try linkLine(ctx.alloc, target), true, composed_bytes, prov_segments, total, changed);
+    try diffLinkLines(ctx, st, sty, stat_mode, live_path, try linkLine(ctx.alloc, target), true, .file, composed_bytes, prov_segments, total, changed);
 }
 
 /// Diff `live`, a link's line or the line naming another entry, against
-/// `composed`, whose provenance is `prov_segments`: apply replaces the whole
-/// entry, so one hunk replaces every line, even of equal text. The composed
-/// side is masked as `diffOne` masks it; the live side by every form of
-/// every value this run resolved, or, when it is a link (`redact`), each
-/// line whole. mox keeps no outline of a link and cannot tell who made one,
-/// so its target may hold a secret no form finds: one rotated or dropped
-/// since, one kept when `mox remove` released the link, a short line of
-/// one, one trimmed.
+/// `composed`, of `kind`, whose provenance is `prov_segments`: apply
+/// replaces the whole entry, so one hunk replaces every line, even of equal
+/// text. The composed side is masked as `composedShown` masks it; the live
+/// side by every form of every value this run resolved, or, when it is a
+/// link (`redact`), each line whole. mox keeps no outline of a link and
+/// cannot tell who made one, so its target may hold a secret no form
+/// finds: one rotated or dropped since, one kept when `mox remove`
+/// released the link, a short line of one, one trimmed.
 fn diffLinkLines(
     ctx: *app.Ctx,
     st: *State,
@@ -626,6 +607,7 @@ fn diffLinkLines(
     live_path: []const u8,
     live: []const u8,
     redact: bool,
+    kind: Composed,
     composed: []const u8,
     prov_segments: []const mox.provenance.map.Segment,
     total: *Stat,
@@ -648,7 +630,7 @@ fn diffLinkLines(
         @memset(all, mox.provenance.map.line_redaction);
         break :blk all;
     } else try formsShown(ctx.alloc, forms, a_lines);
-    try ctx.out.writeAll(try renderFile(ctx.alloc, live_path, a_shown, try composedShown(ctx.alloc, forms, b_lines, &hunks, prov_segments), &hunks, sty));
+    try ctx.out.writeAll(try renderFile(ctx.alloc, live_path, a_shown, try composedShown(ctx.alloc, kind, forms, b_lines, &hunks, prov_segments), &hunks, sty));
 }
 
 /// The one hunk that replaces all `a_len` lines with all `b_len`.
@@ -680,7 +662,7 @@ fn diffOne(
         return;
     }
     const live = (try readLive(ctx, live_path)) orelse return;
-    try diffContent(ctx, st, sty, stat_mode, live_path, live, false, composed_bytes, prov_segments, total, changed);
+    try diffContent(ctx, st, sty, stat_mode, live_path, live, false, .file, composed_bytes, prov_segments, total, changed);
 }
 
 /// The content of the live file at `live_path`, empty when it is absent, or
@@ -696,9 +678,9 @@ fn readLive(ctx: *app.Ctx, live_path: []const u8) !?[]const u8 {
     };
 }
 
-/// `diffOne` against `live`, the live file's content. With `whole`, the
-/// live file is not of the kind composed, so one hunk replaces every line,
-/// even of equal text.
+/// `diffOne` against `live`, the live file's content, for a composed side
+/// of `kind`. With `whole`, the live file is not of the kind composed, so
+/// one hunk replaces every line, even of equal text.
 fn diffContent(
     ctx: *app.Ctx,
     st: *State,
@@ -707,6 +689,7 @@ fn diffContent(
     live_path: []const u8,
     live: []const u8,
     whole: bool,
+    kind: Composed,
     composed_bytes: []const u8,
     prov_segments: []const mox.provenance.map.Segment,
     total: *Stat,
@@ -740,7 +723,7 @@ fn diffContent(
             return;
         };
         const forms = try runForms(st, ctx.alloc);
-        const b_shown = try composedShown(ctx.alloc, forms, b_lines, hunks, prov_segments);
+        const b_shown = try composedShown(ctx.alloc, kind, forms, b_lines, hunks, prov_segments);
         const m: LiveMask = .{
             .forms = forms,
             .outline = recorded,

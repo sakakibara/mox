@@ -319,7 +319,39 @@ test "diff: a secret of several short lines in a link target after blank lines i
     const d = try h.run(&.{ "mox", "diff" });
     try std.testing.expectEqual(@as(u8, 0), d.rc);
     const red = mox.provenance.map.secret_redaction;
-    try std.testing.expect(std.mem.indexOf(u8, d.out, "@@ -1,0 +1,2 @@\n+symlink -> /nonexistent/" ++ red ++ "\n+" ++ red ++ "/x\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d.out, "@@ -1,0 +1,2 @@\n+symlink -> " ++ red ++ "\n+" ++ red ++ "\n") != null);
+}
+
+test "diff: a regular file's secret line is masked at its values as the file holds them, not as a link target holds them" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // `ab`, the first value trimmed, is no form of a file's: `tab` is left
+    // as it is, and the line is shown in part. The JSON value is found by
+    // its escaped form.
+    const h = try testutil.setup(a, io, &tmp, .{ .create_repo_src = true, .extra_env = &.{
+        .{ .name = "MOX_TEST_A", .value = "  ab" },
+        .{ .name = "MOX_TEST_B", .value = "longsecretvalue" },
+        .{ .name = "MOX_TEST_Q", .value = "ab\"cd-quoted" },
+    } });
+    try writeRepo(io, &tmp, "repo/src/app.conf", "x=1\nv=<secret:env:MOX_TEST_A>/<secret:env:MOX_TEST_B>/tab\ny=1\n");
+    try writeRepo(io, &tmp, "repo/src/app.json", "{\n  \"pw\": \"<secret:env:MOX_TEST_Q>\",\n  \"n\": 1\n}\n");
+    try std.testing.expectEqual(@as(u8, 0), (try h.run(&.{ "mox", "apply" })).rc);
+    const conf = try h.liveOf("app.conf");
+    const json = try h.liveOf("app.json");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = conf, .data = "x=1\nv=  ab/longsecretvalue/tab2\ny=1\n" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = json, .data = "{\n  \"pw\": \"ab\\\"cd-quoted-2\",\n  \"n\": 1\n}\n" });
+
+    const d = try h.run(&.{ "mox", "diff" });
+    try std.testing.expectEqual(@as(u8, 0), d.rc);
+    const red = mox.provenance.map.secret_redaction;
+    const want = try std.fmt.allocPrint(a, "--- {s} (live)\n+++ {s} (composed)\n@@ -2,1 +2,1 @@\n-{s}\n+v={s}/{s}/tab\n" ++
+        "--- {s} (live)\n+++ {s} (composed)\n@@ -2,1 +2,1 @@\n-  \"pw\": \"{s}\",\n+  \"pw\": \"{s}\",\n", .{ conf, conf, mox.provenance.map.line_redaction, red, red, json, json, red, red });
+    try std.testing.expectEqualStrings(want, d.out);
 }
 
 test "diff: a live file it cannot read is reported, at a link's path as the link replacing it, and every other file still diffs" {

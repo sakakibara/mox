@@ -240,19 +240,25 @@ const ClassCtx = struct {
     /// Whether every managed file has been composed for the secrets it
     /// resolves (`resolvedValues`).
     resolved_all: *bool,
-    /// Each resolved value's reference with its written forms, built on
-    /// first use.
+    /// Each resolved value's reference with its forms, built on first use.
     held: *?[]const Held,
 
-    /// Why a line holding `text` is not routed when it holds a written form
-    /// of a value this run resolved, naming every reference whose value it
-    /// holds, never the value; null when it holds none.
-    fn heldReason(cc: *const ClassCtx, text: []const u8) !?[]const u8 {
+    /// Why `text`, a line or a link's target as `holder` says, is not
+    /// routed when it holds a written form of a value this run resolved,
+    /// naming every reference whose value it holds, never the value; null
+    /// when it holds none. A target holds a value also with the whitespace
+    /// at its edges trimmed (`shapes.resolvedForms`), and on any of its
+    /// lines.
+    fn heldReason(cc: *const ClassCtx, text: []const u8, holder: Holder) !?[]const u8 {
         if (cc.held.* == null) {
             _ = try cc.resolvedValues();
             var all: std.ArrayList(Held) = .empty;
             var it = cc.secrets.cache.map.iterator();
-            while (it.next()) |e| try all.append(cc.arena, .{ .ref = e.key_ptr.*, .forms = try shapes.writtenForms(cc.arena, &.{e.value_ptr.*}) });
+            while (it.next()) |e| try all.append(cc.arena, .{
+                .ref = e.key_ptr.*,
+                .forms = try shapes.writtenForms(cc.arena, &.{e.value_ptr.*}),
+                .target_forms = try shapes.resolvedForms(cc.arena, &.{e.value_ptr.*}),
+            });
             cc.held.* = all.items;
         }
         if (cc.held.*.?.len == 0) return null;
@@ -260,7 +266,14 @@ const ClassCtx = struct {
         var names: std.ArrayList([]const u8) = .empty;
         for (cc.held.*.?) |h| {
             var spans: std.ArrayList(shapes.Span) = .empty;
-            try shapes.formSpans(cc.arena, text, h.forms, &spans);
+            switch (holder) {
+                .line => try shapes.formSpans(cc.arena, text, h.forms, &spans),
+                .target => {
+                    try shapes.formSpans(cc.arena, text, h.target_forms, &spans);
+                    var lines = std.mem.splitScalar(u8, text, '\n');
+                    while (lines.next()) |l| try shapes.formSpans(cc.arena, l, h.target_forms, &spans);
+                },
+            }
             if (spans.items.len > 0) try names.append(cc.arena, h.ref);
         }
         if (names.items.len == 0) return null;
@@ -269,7 +282,7 @@ const ClassCtx = struct {
                 return std.mem.lessThan(u8, x, y);
             }
         }.lt);
-        try refs.appendSlice(cc.arena, "may hold a secret: a line holding the value of ");
+        try refs.print(cc.arena, "may hold a secret: a {s} holding the value of ", .{@tagName(holder)});
         for (names.items, 0..) |n, i| {
             if (i > 0) try refs.appendSlice(cc.arena, ", ");
             try refs.print(cc.arena, "<secret:{s}>", .{n});
@@ -4768,7 +4781,7 @@ fn routeStructChanges(
     for (changes, 0..) |change, ki| {
         const label = try keyPathLabel(cc.arena, change.path);
         const new_text = if (change.new) |v| try commit_struct.valueInline(cc.arena, v) else "";
-        if (try cc.heldReason(label) orelse try cc.heldReason(new_text)) |why| {
+        if (try cc.heldReason(label, .line) orelse try cc.heldReason(new_text, .line)) |why| {
             ra.manual_count.* += 1;
             ra.manual_hunks[fidx] += 1;
             ra.pending.* = true;
@@ -5271,7 +5284,9 @@ fn emptyDocText(format: commit_struct.Format) []const u8 {
 /// and live targets differing is expected (they differ in the resolved
 /// value), and literal-syncing would bake that resolved value into the
 /// source, permanently discarding the capture -- so this always refuses, and
-/// a secret-derived target is never even considered for a literal write.
+/// a secret-derived target is never even considered for a literal write. A
+/// live target holding a value this run resolved is refused too, before
+/// anything prints it.
 fn processSymlinkFile(
     cc: *const ClassCtx,
     ra: *const RunAccum,
@@ -5313,7 +5328,8 @@ fn processSymlinkFile(
     // A whole-file `when` gate false for this machine: nothing composes here,
     // so there is no current target to compare the live one against.
     const bytes = composed orelse return .cont;
-    const composed_target = std.mem.trim(u8, bytes, " \t\r\n");
+    const link = try mox.provenance.map.linkTarget(cc.arena, bytes, prov.items);
+    const composed_target = link.target;
 
     // The SAME disposition rule `mox apply`/`mox status` classify by: not
     // drift covers both an already-matching link and a "safe reassert" (the
@@ -5321,7 +5337,7 @@ fn processSymlinkFile(
     // since) -- neither needs `keep`.
     if (mox.apply.drift.symlinkDisposition(site, recorded_target, composed_target, false) != .drift) return .cont;
 
-    const has_secret = mox.provenance.map.hasSecret(prov.items);
+    const has_secret = mox.provenance.map.hasSecret(link.segments);
     const has_capture = has_secret or hasInterpolated(prov.items);
     if (has_capture) {
         const why = if (has_secret)
@@ -5330,6 +5346,16 @@ fn processSymlinkFile(
             "its target is derived from a capture (e.g. <machine.X>)";
         try cc.stdout.print(
             "  manual: {f} (symlink target changed, but {s}; keeping would discard it -- edit the source directly)\n",
+            .{ display.of(file.live_path, cc.m_state.home), why },
+        );
+        ra.manual_count.* += 1;
+        ra.manual_hunks[fidx] += 1;
+        ra.pending.* = true;
+        return .cont;
+    }
+    if (try cc.heldReason(live_target, .target)) |why| {
+        try cc.stdout.print(
+            "  manual: {f} (symlink target changed, but its target {s} -- edit the source directly)\n",
             .{ display.of(file.live_path, cc.m_state.home), why },
         );
         ra.manual_count.* += 1;
@@ -8010,9 +8036,12 @@ fn matchCaptures(arena: std.mem.Allocator, template: []const u8, line: []const u
     return caps;
 }
 
-/// A value this run resolved, by its reference, and the forms it is written
-/// in.
-const Held = struct { ref: []const u8, forms: shapes.Forms };
+/// A value this run resolved, by its reference, and the forms a line and a
+/// link target hold it in.
+const Held = struct { ref: []const u8, forms: shapes.Forms, target_forms: shapes.Forms };
+
+/// What `heldReason` judges: a line, or a link's target.
+const Holder = enum { line, target };
 
 /// A file's hunks as loop routing reads them: the baseline and its
 /// provenance, the live lines and their realignment, and a compose of the
@@ -8057,7 +8086,7 @@ fn guardOf(cc: *const ClassCtx, a_lines: []const []const u8, b_lines: []const []
     const b = try cc.arena.alloc([]const u8, b_lines.len);
     const holds = try cc.arena.alloc(?[]const u8, b_lines.len);
     for (b_lines, b, holds) |l, *o, *h| {
-        h.* = try cc.heldReason(l);
+        h.* = try cc.heldReason(l, .line);
         o.* = if (h.* != null) mox.provenance.map.line_redaction else try maskedLine(cc.arena, l, forms);
     }
     const o = outline orelse return .{ .a = a, .b = b, .literal = null, .holds = holds };
