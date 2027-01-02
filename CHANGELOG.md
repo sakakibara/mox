@@ -4,7 +4,7 @@ All notable changes to mox are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.16.0] - 2027-01-02
 
 ### Added
 - A symlink source of any key takes axis overlays: its base and each
@@ -211,9 +211,8 @@ All notable changes to mox are documented here. The format follows
   prints the link; a value resolved into any link target is masked in
   every other file, and a resolved value is also masked without the
   whitespace at its edges, as a link target holds it, when at least 8
-  bytes are left.
-  `mox commit` now counts a value resolved into a link target among
-  those it never writes into a source.
+  bytes are left. `mox commit` now counts a value resolved into a link
+  target among those it never writes into a source.
 - A live file `mox diff` cannot read is reported on stderr (`mox diff:
   <path>: read failed: <error>`), the rest of the run goes on, and diff
   exits 0, as it does for its other per-file errors. diff stopped the
@@ -2407,6 +2406,7 @@ Nothing about a machine is recorded outside it.
   contradictory or mistyped whole-file gate.
 - Single-writer lock on mutating commands.
 
+[0.16.0]: https://github.com/sakakibara/mox/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/sakakibara/mox/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/sakakibara/mox/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/sakakibara/mox/compare/v0.13.1...v0.14.0
